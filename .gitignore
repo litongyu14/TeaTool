@@ -1,0 +1,21 @@
+# 本地配置（可能包含 API Key）
+teatool_config.json
+teatool_java.properties
+
+# 缓存
+teatool_cache.json
+teatool_vmct_cache.json
+
+# Python
+__pycache__/
+*.py[cod]
+
+# Java 构建产物
+java-build/
+
+# 发布压缩包
+dist/
+
+# 临时文件
+*.tmp
+hs_err_pid*.log
