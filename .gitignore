@@ -13,8 +13,11 @@ __pycache__/
 # Java 构建产物
 java-build/
 
-# 发布压缩包
+# 发布压缩包（本地打包，另行发布 Release）
 dist/
+
+# 测试临时目录
+.test-tmp/
 
 # 临时文件
 *.tmp

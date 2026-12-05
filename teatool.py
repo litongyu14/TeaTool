@@ -3,14 +3,19 @@
 """teatool —— 通用 Minecraft 模组 jar 汉化工具
 
 流程：
-  1. 打开 jar，扫描 assets/*/lang/*.json 语言文件
-  2. 调用 DeepSeek API 翻译选中的英文语言文件
-  3. 生成 zh-cn.json（按源文件命名规则），并覆盖 en-us.json 的内容
+  1. 打开 jar，扫描 assets/*/lang/*.json 语言文件（含 META-INF/jarjar 嵌套 jar）
+  2. 跳过已有中文的条目，其余调用所选服务翻译
+  3. 生成 zh-cn.json，并覆盖 en-us.json 的内容
   4. 重新打包输出 xxx-zhcn.jar（原 jar 不动）
 
 仅使用 Python 标准库。API Key 由使用者在界面中自行填写。
+
+命令行模式（供 Java 界面调用）：
+  python teatool.py --cli
+  stdin 每行 key=URL编码后的值，entry=... 可重复；stdout 为制表符协议行。
 """
 
+import copy
 import hashlib
 import hmac
 import io
@@ -20,6 +25,7 @@ import queue
 import random
 import re
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -27,16 +33,22 @@ import urllib.parse
 import urllib.request
 import uuid
 import zipfile
+import zlib
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-
-import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
 
 APP_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = APP_DIR / "teatool_config.json"
 VMCT_API = "https://dict.vmct.top/api/dict/search"
-VMCT_MAX_QUERY = 50
+VMCT_MAX_QUERY = 50          # 超过该长度的文本不再查询词典
+VMCT_SEARCH_CHARS = 280      # 词典查询只使用首段文字，避免超长请求
+VMCT_WORKERS = 4             # 词典并发查询数
+VMCT_RETRY = 2
+CALL_WORKERS = 4             # 免费 / 官方接口并发数
+MAX_FAIL_RATE = 0.5          # 单批失败率超过该值判定为服务不可用
+
+USER_AGENT = "teatool/2.1"
 
 PROVIDERS = {
     "DeepSeek": {
@@ -90,7 +102,7 @@ PROVIDERS = {
     },
 }
 
-# 配色
+# 配色（Python 界面）
 BG = "#eef1f8"
 CARD = "#ffffff"
 BORDER = "#dbe1ee"
@@ -103,33 +115,40 @@ LOG_BG = "#0f172a"
 OK_COLOR = "#16a34a"
 WARN_COLOR = "#b45309"
 
+MAX_PREVIEW_ROWS = 20000
+
 SYSTEM_PROMPT = (
     "你是专业的 Minecraft 模组简体中文本地化译者。"
-    "用户会提供一个 JSON，格式为 {\"items\": {\"1\": {\"k\": \"键名\", \"t\": \"英文文本\"}}}，"
-    "其中 k 是语言文件的键名（仅用于理解上下文），t 是待翻译文本。\n"
-    "请输出 JSON：{\"translations\": {\"1\": \"译文\", ...}}，编号与输入一一对应。\n"
+    "用户会提供一个 JSON：{\"items\": {\"1\": {\"k\": \"键名\", \"t\": \"英文文本\"}}}，"
+    "k 是语言文件的键名（仅用于理解上下文，不要翻译或输出），t 是待翻译文本。\n"
+    "请只输出 JSON：{\"translations\": {\"1\": \"译文\", ...}}，编号与输入一一对应，一条都不能少。\n"
     "规则：\n"
     "1. 严格原样保留所有占位符与格式码：%s、%d、%1$s、%(name)s、{0}、§a、§l 等，"
     "不得新增、删除或改动；换行符数量也要保持一致。\n"
-    "2. 键名不要翻译，也不要输出。\n"
-    "3. 使用简洁、自然的游戏界面用语，术语前后一致；有术语表时优先采用术语表译法。\n"
-    "4. 只输出 JSON，不要 markdown 代码块、不要解释。\n"
-    "5. 无需翻译的文本（纯符号、专有名词、代码片段）原样返回。"
+    "2. 使用简洁、自然的游戏界面用语，术语前后一致；有术语表时优先采用术语表译法。\n"
+    "3. 不要输出 markdown 代码块、不要解释。\n"
+    "4. 无需翻译的文本（纯符号、专有名词、代码片段）原样返回。"
 )
 
 TOKEN_RE = re.compile(
     r"%(?:\d+\$)?[-0-9.]*[A-Za-z%]"                       # %s %d %1$s %02d %%
     r"|%\([A-Za-z_][A-Za-z0-9_]*\)[-0-9.]*[A-Za-z]"       # %(name)s
-    r"|\{[^{}]{0,20}\}"                                   # {0} {name}
+    r"|\{\d+\}"                                           # {0}
     r"|§[0-9A-Fa-fK-ORk-or]"                              # § 颜色/格式码
 )
+# {name} 只识别非 JSON 字面量（避免把 {"text": ...} 这类示例误判为占位符）
+BRACE_TOKEN_RE = re.compile(r"\{(?!\"|[^{}\s]*\"\s*:)[^{}\s]{1,20}\}")
 
 CJK_RE = re.compile(r"[\u3400-\u9fff]")
+LETTER_RE = re.compile(r"[A-Za-z]")
+ENGLISH_BASES = ("en_us.json", "en-us.json", "en_gb.json", "en-gb.json")
 
 
 class Canceled(Exception):
     pass
 
+
+# ---------------------------------------------------------------- 文本工具
 
 def sha1(text):
     return hashlib.sha1(text.encode("utf-8")).hexdigest()
@@ -140,15 +159,24 @@ def needs_translation(text):
         return False
     if CJK_RE.search(text):
         return False
-    return bool(re.search(r"[A-Za-z]", text))
+    return bool(LETTER_RE.search(text))
+
+
+def protected_tokens(text):
+    """原文中的占位符 / 格式码，按多重集比较。"""
+    tokens = TOKEN_RE.findall(text) + BRACE_TOKEN_RE.findall(text)
+    return Counter(tokens)
 
 
 def placeholder_stats(text):
-    return Counter(TOKEN_RE.findall(text)), text.count("\n")
+    return protected_tokens(text), text.count("\n")
 
 
 def protected_ok(src, dst):
+    """译文非空、包含中文，且占位符与换行数量与原文一致。"""
     if not dst or not dst.strip():
+        return False
+    if not CJK_RE.search(dst):
         return False
     return placeholder_stats(src) == placeholder_stats(dst)
 
@@ -181,6 +209,193 @@ def get_path(obj, path):
     return obj
 
 
+def _all_paths(obj, path=()):
+    """遍历所有键路径（含非字符串值），不产生中间列表。"""
+    yield tuple(path)
+    if isinstance(obj, dict):
+        items = list(obj.items())
+        for k, v in items:
+            for sub in _all_paths(v, path + (k,)):
+                yield sub
+    elif isinstance(obj, list):
+        for i in range(len(obj)):
+            for sub in _all_paths(obj[i], path + (i,)):
+                yield sub
+
+
+def fill_missing(target, source, keys=None):
+    """把 source 中有而 target 缺失的键补进 target（递归），返回补入条数。
+
+    keys 为可选的顶层键过滤集：只把 keys 中的新条目补入，已存在的键仍会递归补齐。
+    """
+    added = 0
+    if isinstance(target, dict) and isinstance(source, dict):
+        for key, value in source.items():
+            if key not in target:
+                if keys is not None and not (isinstance(key, str) and key in keys):
+                    continue
+                target[key] = value
+                added += 1
+            else:
+                added += fill_missing(target[key], value, keys)
+    return added
+
+
+def _count_cjk(obj):
+    return sum(1 for _, text in iter_strings(obj) if CJK_RE.search(text))
+
+
+def merge_translation(original, translated):
+    """合并译文与原文：以原文的键顺序为准，值取译文中有中文的条目。
+
+    这样既不会丢失原文里的非字符串值（数字、布尔、列表），也不会
+    把未翻译的键连同官方 zh_cn 一起丢掉。
+    """
+    if not _is_plain_dict(original):
+        return copy.deepcopy(translated)
+    if not _is_plain_dict(translated):
+        return copy.deepcopy(original)
+    result = {}
+    original_items = list(original.items())
+    for key, src in original_items:
+        here = (key,)
+        if _is_plain_dict(src):
+            result[key] = merge_translation(src, translated.get(key))
+            continue
+        if isinstance(src, list) and _is_list_of_dicts(src):
+            picked = translated.get(key)
+            items = []
+            for index in range(len(src)):
+                if isinstance(picked, list) and index < len(picked):
+                    items.append(merge_translation(src[index], picked[index]))
+                else:
+                    items.append(copy.deepcopy(src[index]))
+            result[key] = items
+            continue
+        value = translated.get(key)
+        if _is_chinese(value):
+            result[key] = value
+        else:
+            result[key] = copy.deepcopy(src)
+    return result
+
+
+def merge_by_source(source, translated):
+    """以原文的键顺序为准，生成译文与原文合并后的对象（值取译文中的中文）。"""
+    if not _is_plain_dict(source):
+        return copy.deepcopy(translated)
+    values = {}
+    _gather_chinese(translated, values, ())
+    result = {}
+    _build_merged(result, source, values, ())
+    return result
+
+
+def _overlay(target, full, base):
+    """按 full 的顺序生成 target；base 中已有的键使用 base 的值（保持嵌套结构）。"""
+    base_items = base if _is_plain_dict(base) else {}
+    for key, value in list(full.items()):
+        if key in base_items:
+            official = base_items[key]
+            if _is_plain_dict(value) and _is_plain_dict(official):
+                child = {}
+                _overlay(child, value, official)
+                target[key] = child
+            else:
+                target[key] = copy.deepcopy(official)
+        else:
+            target[key] = copy.deepcopy(value)
+    return target
+
+
+def _is_list_of_dicts(value):
+    if not value:
+        return False
+    for item in value:
+        if not _is_plain_dict(item):
+            return False
+    return True
+
+
+def _gather_chinese(obj, out, path):
+    """把 obj 中所有中文译文按路径收集到 out（后写入的覆盖先写入的）。"""
+    if _is_plain_dict(obj):
+        for key, value in list(obj.items()):
+            _gather_chinese(value, out, path + (key,))
+    elif isinstance(obj, list):
+        for index in range(len(obj)):
+            _gather_chinese(obj[index], out, path + (index,))
+    elif _is_chinese(obj) and len(path) > 0:
+        out[path] = obj
+
+
+def _build_merged(target, base, values, path):
+    """按 base 的键顺序构建 target；译文里多出来的中文键追加到末尾。"""
+    base_keys = set(base.keys()) if _is_plain_dict(base) else set()
+    for key, value in list(base.items()):
+        here = path + (key,)
+        if _is_plain_dict(value):
+            child = {}
+            _build_merged(child, value, values, here)
+            target[key] = child
+            continue
+        if isinstance(value, list) and _is_list_of_dicts(value):
+            items = []
+            for index in range(len(value)):
+                child = {}
+                _build_merged(child, value[index], values, here + (index,))
+                items.append(child)
+            target[key] = items
+            continue
+        if here in values:
+            target[key] = values[here]
+        else:
+            target[key] = copy.deepcopy(value)
+    for key in list(values.keys()):
+        if len(key) != len(path) + 1:
+            continue
+        if key[:len(path)] != path:
+            continue
+        rel = key[-1]
+        if rel in base_keys:
+            continue
+        target[rel] = values[key]
+    return target
+
+
+def _lookup(obj, path):
+    for key in path:
+        if isinstance(obj, dict):
+            if key not in obj:
+                return None
+            obj = obj[key]
+        elif isinstance(obj, list):
+            if not isinstance(key, int):
+                return None
+            if key < 0 or key >= len(obj):
+                return None
+            obj = obj[key]
+        else:
+            return None
+    return obj
+
+
+def _assign(obj, path, value):
+    for key in path[:-1]:
+        obj = obj[key]
+    obj[path[-1]] = value
+
+
+def _is_chinese(value):
+    if not isinstance(value, str):
+        return False
+    return CJK_RE.search(value) is not None
+
+
+def _is_plain_dict(value):
+    return isinstance(value, dict)
+
+
 def posix_base(name):
     return name.rsplit("/", 1)[-1]
 
@@ -189,6 +404,10 @@ def is_lang_entry(name):
     return (name.startswith("assets/") and "/lang/" in name
             and name.lower().endswith(".json")
             and not posix_base(name).lower().startswith("zh"))
+
+
+def is_english_entry(name):
+    return posix_base(name).lower() in ENGLISH_BASES
 
 
 def nested_lang_entries(zf, prefix="", depth=0, max_depth=3):
@@ -209,6 +428,21 @@ def nested_lang_entries(zf, prefix="", depth=0, max_depth=3):
     return found
 
 
+def scan_lang_entries(jar):
+    with zipfile.ZipFile(jar) as zf:
+        candidates = [n for n in zf.namelist() if is_lang_entry(n)]
+        nested = nested_lang_entries(zf)
+    candidates.extend(nested)
+    # 去重并保持顺序
+    seen = set()
+    out = []
+    for name in candidates:
+        if name not in seen:
+            seen.add(name)
+            out.append(name)
+    return out, nested
+
+
 def read_entry(zf, entry):
     """读取语言文件内容，支持 jar!/inner 形式（可多层嵌套）。"""
     if "!/" in entry:
@@ -218,7 +452,121 @@ def read_entry(zf, entry):
     return zf.read(entry)
 
 
+def _decompress_raw(info, data):
+    """按原始 zip 数据解压条目内容（独立于 zipfile 的状态）。"""
+    method = info.compress_type
+    if method == zipfile.ZIP_STORED:
+        return data
+    if method == zipfile.ZIP_DEFLATED:
+        return zlib.decompress(data, -15)
+    if method == zipfile.ZIP_BZIP2:
+        import bz2
+        return bz2.decompress(data)
+    if method == zipfile.ZIP_LZMA:
+        import lzma
+        return lzma.LZMADecompressor().decompress(data)
+    raise ValueError("不支持的压缩方式：%s" % method)
+
+
+class JarSource(object):
+    """以只读方式持有 jar 的所有条目（含嵌套 jar 的虚拟路径）及其 ZipInfo。
+
+    直接解析 zip 结构并按需解压，读取/重写过程中不反复开关原始 zip。
+    这样既避免部分 Python 版本在同一调用内多次打开同一路径时的读取异常，
+    也避免 zipfile 内部状态在多次读写之间被复用而互相干扰。
+    """
+
+    def __init__(self, path):
+        with open(path, "rb") as fh:
+            self._init(fh.read())
+
+    @classmethod
+    def from_bytes(cls, data):
+        obj = cls.__new__(cls)
+        obj._init(data)
+        return obj
+
+    def _init(self, data):
+        with zipfile.ZipFile(io.BytesIO(data)) as zf:
+            self.comment = zf.comment
+            infos = zf.infolist()
+            length = len(data)
+            entries = []
+            for info in infos:
+                if info.header_offset >= length:
+                    continue
+                name_len = int.from_bytes(data[info.header_offset + 26:info.header_offset + 28], "little")
+                extra_len = int.from_bytes(data[info.header_offset + 28:info.header_offset + 30], "little")
+                start = info.header_offset + 30 + name_len + extra_len
+                end = start + info.compress_size
+                if end > length:
+                    continue
+                entries.append((info, data[start:end]))
+        self.order = [info.filename for info, _ in entries if not info.is_dir()]
+        self.infos = {info.filename: info for info, _ in entries}
+        self.files = {}
+        for info, raw in entries:
+            if info.is_dir():
+                continue
+            try:
+                self.files[info.filename] = _decompress_raw(info, raw)
+            except Exception:
+                continue
+        self._expand()
+
+    def _expand(self):
+        for _ in range(2):
+            nested, nested_infos = {}, {}
+            for name in list(self.files):
+                if not name.lower().endswith(".jar"):
+                    continue
+                prefix = name + "!/"
+                if any(k.startswith(prefix) for k in self.files):
+                    continue
+                try:
+                    inner = JarSource.from_bytes(self.files[name])
+                except Exception:
+                    continue
+                for item in inner.order:
+                    nested[prefix + item] = inner.files[item]
+                    nested_infos[prefix + item] = inner.infos[item]
+            if not nested:
+                break
+            self.files.update(nested)
+            self.infos.update(nested_infos)
+
+    def exists(self, entry):
+        return entry in self.files
+
+    def read(self, entry):
+        try:
+            return self.files[entry]
+        except KeyError:
+            raise KeyError("jar 中不存在条目：%s" % entry)
+
+    def lang_entries(self):
+        """外层与嵌套 jar 中的语言文件（outer.jar!/path 形式）。"""
+        out = [n for n in self.order if is_lang_entry(n)]
+        for n in self.files:
+            if n not in out and "!/" in n and is_lang_entry(n.split("!/")[-1]):
+                out.append(n)
+        return out
+
+
+def read_entry(zf, entry):
+    """读取语言文件内容，支持 jar!/inner 形式（可多层嵌套）。"""
+    if isinstance(zf, JarSource):
+        return zf.read(entry)
+    if "!/" in entry:
+        outer, rest = entry.split("!/", 1)
+        with zipfile.ZipFile(io.BytesIO(zf.read(outer))) as inner:
+            return read_entry(inner, rest)
+    return zf.read(entry)
+
+
 def entry_exists(zf, entry):
+    if isinstance(zf, JarSource):
+        return zf.exists(entry)
     if "!/" in entry:
         outer, rest = entry.split("!/", 1)
         try:
@@ -227,6 +575,17 @@ def entry_exists(zf, entry):
         except Exception:
             return False
     return entry in zf.namelist()
+
+
+def signature_entries(jar):
+    """返回 jar 中 META-INF 下的签名文件。"""
+    try:
+        with zipfile.ZipFile(jar) as zf:
+            return [n for n in zf.namelist()
+                    if n.startswith("META-INF/")
+                    and n.upper().endswith((".SF", ".RSA", ".DSA", ".EC"))]
+    except Exception:
+        return []
 
 
 def modid_of(entry):
@@ -238,24 +597,26 @@ def modid_of(entry):
 
 
 def zh_name(entry):
-    """按源文件命名规则生成中文文件名：en-us->zh-cn, en_us->zh_cn。"""
+    """按源文件命名规则生成中文文件名：en_us/en_us 段 -> zh_cn，其余 -> zh-cn。"""
     folder, _, base = entry.rpartition("/")
     low = base.lower()
-    if low == "en_us.json":
-        new = "zh_cn.json"
+    if "en_us" in low:
+        new = base.lower().replace("en_us", "zh_cn")
+    elif "en-us" in low:
+        new = base.lower().replace("en-us", "zh-cn")
     else:
-        new = "zh-cn.json"
+        new = "zh_cn.json"
     return (folder + "/" + new) if folder else new
 
 
 def unique_path(folder, name):
-    target = folder / name
+    target = Path(folder) / name
     if not target.exists():
         return target
     stem, ext = os.path.splitext(name)
     i = 1
     while True:
-        cand = folder / ("%s(%d)%s" % (stem, i, ext))
+        cand = Path(folder) / ("%s(%d)%s" % (stem, i, ext))
         if not cand.exists():
             return cand
         i += 1
@@ -265,19 +626,56 @@ def norm_text(value):
     return re.sub(r"\s+", " ", str(value).strip()).casefold()
 
 
-def vmct_search(text, timeout=20):
+def make_batches(todo, max_items, max_chars=8000):
+    """按条数与字符数分批；单条超长时单独成批。"""
+    current, chars = [], 0
+    for item in todo:
+        size = len(item[2])
+        if current and (len(current) >= max_items or chars + size > max_chars):
+            yield current
+            current, chars = [], 0
+        current.append(item)
+        chars += size
+    if current:
+        yield current
+
+
+def split_terms(glossary, text, hits=None):
+    """拆出出现在原文中的术语，避免重复随批次发送。"""
+    hits = hits if hits is not None else set()
+    matched = {}
+    low = norm_text(text)
+    for term, trans in glossary.items():
+        key = norm_text(term)
+        if key and key in low and key not in hits:
+            hits.add(key)
+            matched[term] = trans
+    return matched
+
+
+# ---------------------------------------------------------------- VMCT 词典
+
+def vmct_search(text, timeout=15):
     """查询 dict.vmct.top 词典，返回结果列表。"""
+    query = text if len(text) <= VMCT_SEARCH_CHARS else text[:VMCT_SEARCH_CHARS]
     params = urllib.parse.urlencode({
-        "q": text, "page": "1", "mode": "en2zh", "source": "extended", "v": "0",
+        "q": query, "page": "1", "mode": "en2zh", "source": "extended", "v": "0",
     })
     req = urllib.request.Request(
         VMCT_API + "?" + params,
-        headers={"Accept": "application/json", "User-Agent": "teatool/1.0"},
+        headers={"Accept": "application/json", "User-Agent": USER_AGENT},
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         data = json.loads(resp.read().decode("utf-8"))
-    results = data.get("results", [])
+    results = data.get("results", []) if isinstance(data, dict) else []
     return results if isinstance(results, list) else []
+
+
+def _frequency(item):
+    try:
+        return int(item.get("frequency", 0) or 0)
+    except Exception:
+        return 0
 
 
 def pick_exact(text, results, mod_hint=""):
@@ -298,11 +696,7 @@ def pick_exact(text, results, mod_hint=""):
     def rank(item):
         mods = str(item.get("all_mods", "")).lower()
         mod_hit = 100 if mod_hint and mod_hint in mods else 0
-        try:
-            freq = int(item.get("frequency", 0) or 0)
-        except Exception:
-            freq = 0
-        return (mod_hit, freq)
+        return (mod_hit, _frequency(item))
 
     candidates.sort(key=rank, reverse=True)
     return candidates[0]["trans_name"].strip()
@@ -324,11 +718,7 @@ def collect_hints(text, results, limit=6):
             continue
         if len(origin) > 40 or len(trans) > 60:
             continue
-        try:
-            freq = int(item.get("frequency", 0) or 0)
-        except Exception:
-            freq = 0
-        pairs.append((origin, trans, freq))
+        pairs.append((origin, trans, _frequency(item)))
     pairs.sort(key=lambda p: (-len(norm_text(p[0])), -p[2]))
     seen = set()
     out = []
@@ -359,18 +749,34 @@ def merge_glossary(base, hints, limit=120):
     return merged
 
 
+# ---------------------------------------------------------------- 翻译引擎
+
+class QuotaError(Exception):
+    """免费额度耗尽 / 引擎不可继续使用。"""
+
+
+class ApiError(RuntimeError):
+    pass
+
+
+def _get_json(url, data=None, headers=None, timeout=20):
+    req = urllib.request.Request(url, data=data,
+                                 headers=headers or {"Accept": "application/json",
+                                                     "User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
 def mymemory_translate(text, timeout=20):
     """MyMemory 免费翻译接口（无需 Key，匿名每日额度有限）。"""
     params = {"q": text, "langpair": "en|zh-CN"}
     email = os.environ.get("MYMEMORY_EMAIL", "").strip()
     if email:
         params["de"] = email
-    req = urllib.request.Request(
-        "https://api.mymemory.translated.net/get?" + urllib.parse.urlencode(params),
-        headers={"Accept": "application/json", "User-Agent": "teatool/1.0"},
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
+    data = _get_json("https://api.mymemory.translated.net/get?"
+                     + urllib.parse.urlencode(params),
+                     headers={"Accept": "application/json", "User-Agent": USER_AGENT},
+                     timeout=timeout)
     translated = str((data.get("responseData") or {}).get("translatedText", "")).strip()
     try:
         status = int(data.get("responseStatus") or 200)
@@ -379,22 +785,64 @@ def mymemory_translate(text, timeout=20):
     return translated, status
 
 
-def google_translate(text, timeout=6):
+def google_translate(text, timeout=8):
     """Google 免费 gtx 接口（无需 Key；部分地区不可访问）。"""
-    params = {
-        "client": "gtx", "sl": "en", "tl": "zh-CN", "dt": "t", "q": text,
-    }
-    req = urllib.request.Request(
-        "https://translate.googleapis.com/translate_a/single?" + urllib.parse.urlencode(params),
-        headers={"User-Agent": "Mozilla/5.0"},
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
+    params = {"client": "gtx", "sl": "en", "tl": "zh-CN", "dt": "t", "q": text}
+    data = _get_json("https://translate.googleapis.com/translate_a/single?"
+                     + urllib.parse.urlencode(params),
+                     headers={"User-Agent": "Mozilla/5.0"}, timeout=timeout)
     parts = []
     for seg in data[0] if isinstance(data, list) and data else []:
         if isinstance(seg, list) and seg and seg[0]:
             parts.append(seg[0])
-    return "".join(parts).strip()
+    trans = "".join(parts).strip()
+    if not trans:
+        raise RuntimeError("Google 返回为空")
+    return trans
+
+
+def lingva_translate(text, timeout=8):
+    last = None
+    for host in ("lingva.ml", "lingva.garudalinux.org"):
+        try:
+            url = "https://%s/api/v1/en/zh/%s" % (host, urllib.parse.quote(text))
+            data = _get_json(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=timeout)
+            trans = str(data.get("translation") or "").strip()
+            if trans:
+                return trans
+        except Exception as exc:
+            last = exc
+    raise RuntimeError("Lingva 不可用：%s" % last)
+
+
+def simplytranslate(text, timeout=10):
+    params = urllib.parse.urlencode({
+        "engine": "google", "from": "en", "to": "zh-CN", "text": text,
+    })
+    data = _get_json("https://simplytranslate.org/api/translate/?" + params,
+                     headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"},
+                     timeout=timeout)
+    trans = str(data.get("translated-text") or data.get("translated_text") or "").strip()
+    if not trans:
+        raise RuntimeError("SimplyTranslate 返回为空")
+    return trans
+
+
+def custom_translate(text, url_template, field="translation", timeout=15):
+    url = url_template.replace("{text}", urllib.parse.quote(text, safe=""))
+    data = _get_json(url, headers={"User-Agent": "Mozilla/5.0",
+                                   "Accept": "application/json"}, timeout=timeout)
+    value = data
+    for part in (field or "translation").split("."):
+        if part == "":
+            continue
+        if isinstance(value, list):
+            value = value[int(part)]
+        elif isinstance(value, dict):
+            value = value[part]
+        else:
+            raise RuntimeError("响应字段路径不正确：%s" % field)
+    return str(value).strip()
 
 
 def strip_source_suffix(src, dst):
@@ -407,10 +855,6 @@ def strip_source_suffix(src, dst):
     return dst
 
 
-class QuotaError(Exception):
-    pass
-
-
 def mymemory_engine(text):
     trans, status = mymemory_translate(text)
     if trans:
@@ -418,58 +862,6 @@ def mymemory_engine(text):
     if status >= 400 or "MYMEMORY WARNING" in (trans or "").upper():
         raise QuotaError("MyMemory 每日免费额度已用尽")
     return trans
-
-
-def lingva_translate(text, timeout=6):
-    last = None
-    for host in ("lingva.ml", "lingva.garudalinux.org"):
-        try:
-            url = "https://%s/api/v1/en/zh/%s" % (host, urllib.parse.quote(text))
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            trans = str(data.get("translation") or "").strip()
-            if trans:
-                return trans
-        except Exception as exc:
-            last = exc
-    raise RuntimeError("Lingva 不可用：%s" % last)
-
-
-def simplytranslate(text, timeout=8):
-    params = urllib.parse.urlencode({
-        "engine": "google", "from": "en", "to": "zh-CN", "text": text,
-    })
-    req = urllib.request.Request(
-        "https://simplytranslate.org/api/translate/?" + params,
-        headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"},
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    trans = str(data.get("translated-text") or data.get("translated_text") or "").strip()
-    if not trans:
-        raise RuntimeError("SimplyTranslate 返回为空")
-    return trans
-
-
-def custom_translate(text, url_template, field="translation", timeout=15):
-    url = url_template.replace("{text}", urllib.parse.quote(text))
-    req = urllib.request.Request(url, headers={
-        "User-Agent": "Mozilla/5.0", "Accept": "application/json",
-    })
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    value = data
-    for part in (field or "translation").split("."):
-        if part == "":
-            continue
-        if isinstance(value, list):
-            value = value[int(part)]
-        elif isinstance(value, dict):
-            value = value[part]
-        else:
-            raise RuntimeError("响应字段路径不正确")
-    return str(value).strip()
 
 
 def split_credentials(key):
@@ -487,12 +879,12 @@ def baidu_translate(text, appid, secret, timeout=20):
     body = urllib.parse.urlencode({
         "q": text, "from": "en", "to": "zh", "appid": appid, "salt": salt, "sign": sign,
     }).encode()
-    req = urllib.request.Request("https://fanyi-api.baidu.com/api/trans/vip/translate",
-                                 data=body, headers={"Content-Type": "application/x-www-form-urlencoded"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
+    data = _get_json("https://fanyi-api.baidu.com/api/trans/vip/translate", data=body,
+                     headers={"User-Agent": USER_AGENT,
+                              "Content-Type": "application/x-www-form-urlencoded"},
+                     timeout=timeout)
     if data.get("error_code"):
-        raise RuntimeError("百度翻译错误 %s：%s" % (data.get("error_code"), data.get("error_msg")))
+        raise ApiError("百度翻译错误 %s：%s" % (data.get("error_code"), data.get("error_msg")))
     return "".join(item.get("dst", "") for item in data.get("trans_result") or [])
 
 
@@ -506,12 +898,12 @@ def youdao_translate(text, app_key, app_secret, timeout=20):
         "q": text, "from": "en", "to": "zh-CHS", "appKey": app_key,
         "salt": salt, "sign": sign, "signType": "v3", "curtime": curtime,
     }).encode()
-    req = urllib.request.Request("https://openapi.youdao.com/api", data=body,
-                                 headers={"Content-Type": "application/x-www-form-urlencoded"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
+    data = _get_json("https://openapi.youdao.com/api", data=body,
+                     headers={"User-Agent": USER_AGENT,
+                              "Content-Type": "application/x-www-form-urlencoded"},
+                     timeout=timeout)
     if str(data.get("errorCode", "0")) != "0":
-        raise RuntimeError("有道翻译错误 %s" % data.get("errorCode"))
+        raise ApiError("有道翻译错误 %s" % data.get("errorCode"))
     return "".join(data.get("translation") or [])
 
 
@@ -544,31 +936,19 @@ def tencent_translate(text, secret_id, secret_key, region="ap-guangzhou", timeou
     signature = hmac.new(k_signing, string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
     authorization = ("TC3-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s"
                      % (secret_id, scope, signed_headers, signature))
-    req = urllib.request.Request("https://%s/" % host, data=payload.encode("utf-8"), headers={
+    data = _get_json("https://%s/" % host, data=payload.encode("utf-8"), headers={
         "Authorization": authorization, "Content-Type": content_type,
         "X-TC-Action": action, "X-TC-Version": version,
         "X-TC-Timestamp": str(timestamp), "X-TC-Region": region,
-    })
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
+        "User-Agent": USER_AGENT,
+    }, timeout=timeout)
     result = data.get("Response") or {}
     if result.get("Error"):
-        raise RuntimeError("腾讯云翻译错误：%s" % result["Error"].get("Message"))
+        raise ApiError("腾讯云翻译错误：%s" % result["Error"].get("Message"))
     return str(result.get("TargetText") or "").strip()
 
 
-def make_batches(todo, max_items, max_chars=6000):
-    current, chars = [], 0
-    for item in todo:
-        size = len(item[2])
-        if current and (len(current) >= max_items or chars + size > max_chars):
-            yield current
-            current, chars = [], 0
-        current.append(item)
-        chars += size
-    if current:
-        yield current
-
+# ---------------------------------------------------------------- 配置 / 缓存
 
 def read_json_file(path, default):
     try:
@@ -585,20 +965,916 @@ def write_json_file(path, data):
     os.replace(tmp, path)
 
 
-class App(tk.Tk):
+def save_cache(path, cache):
+    try:
+        write_json_file(path, cache)
+    except Exception:
+        pass
+
+
+def load_glossary(path):
+    """读取术语表（每行 英文=中文），返回 {英文: 中文}。"""
+    glossary = {}
+    text = Path(path).read_text(encoding="utf-8-sig")
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        src, dst = line.split("=", 1)
+        if src.strip() and dst.strip():
+            glossary[src.strip()] = dst.strip()
+    return glossary
+
+
+def parse_translations(content, expected):
+    text = (content or "").strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```[A-Za-z]*\s*", "", text)
+        text = re.sub(r"\s*```$", "", text)
+    obj = json.loads(text)
+    if isinstance(obj, dict) and isinstance(obj.get("translations"), dict):
+        obj = obj["translations"]
+    result = {}
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            try:
+                idx = int(str(k).strip())
+            except Exception:
+                continue
+            if idx in expected and isinstance(v, str):
+                result[idx] = v
+    return result
+
+
+# ---------------------------------------------------------------- 翻译核心
+
+class Translator:
+    """与界面无关的翻译 / 打包流程。
+
+    子类或实例可覆盖：log(msg, level)、status(msg)、stats(**fields)、
+    progress(done, total)、row(entry, path, src, dst, level)、outpath(path)、
+    canceled() -> bool。
+    """
+
+    def __init__(self, jar, entries, key="", base="", model="", batch=100,
+                 glossary=None, outdir=".", remove_sig=None, use_dict=False,
+                 provider="DeepSeek", custom=None, resume=False, workers=1):
+        self.jar = str(jar)
+        self.entries = list(entries)
+        self.key = key or ""
+        self.base = base or ""
+        self.model = model or ""
+        self.batch = max(1, int(batch or 100))
+        self.glossary = dict(glossary or {})
+        self.outdir = Path(outdir)
+        self.remove_sig = set(remove_sig or ())
+        self.use_dict = bool(use_dict)
+        self.provider = provider
+        self.custom = custom or {}
+        self.resume = bool(resume)
+        self.workers = max(1, int(workers or 1))
+        self._stop = threading.Event()
+        self.dict_hits = 0
+        self.dict_miss = 0
+        self.src = None
+        self.dict_cache = {}
+        self.dict_cache_path = None
+
+    # ---- 钩子（默认空实现） ----
+    def log(self, msg, level="info"):
+        pass
+
+    def status(self, msg):
+        pass
+
+    def stats(self, **fields):
+        pass
+
+    def progress(self, done, total):
+        pass
+
+    def row(self, entry, path, src, dst, level):
+        pass
+
+    def outpath(self, path):
+        pass
+
+    def canceled(self):
+        return self._stop.is_set()
+
+    def check_cancel(self):
+        if self._stop.is_set():
+            raise Canceled()
+
+    def stop(self):
+        self._stop.set()
+
+    # ---- 主流程 ----
+    def run(self):
+        self.status("解析语言文件…")
+        parsed, existing_zh = self._load_files()
+
+        reused = self._reuse_existing(parsed, existing_zh)
+
+        jobs = []
+        for entry, data in parsed.items():
+            for path, text in iter_strings(data):
+                if needs_translation(text):
+                    jobs.append((entry, path, text))
+        self.log("待翻译条目：%d 条" % len(jobs))
+        self.stats(todo=len(jobs), cached=0, done=0, fail=0)
+        if reused:
+            self.stats(done=reused)
+
+        cache_path = self.outdir / "teatool_cache.json"
+        cache = read_json_file(cache_path, {})
+        if not isinstance(cache, dict):
+            cache = {}
+
+        todo, hit = [], 0
+        for entry, path, text in jobs:
+            h = sha1(text)
+            cached = cache.get(h)
+            if isinstance(cached, str) and cached and protected_ok(text, cached):
+                set_path(parsed[entry], path, cached)
+                hit += 1
+                self.row(entry, path, text, cached, "ok")
+            else:
+                todo.append((entry, path, text, h))
+        self.log("缓存命中：%d 条；需调用接口：%d 条" % (hit, len(todo)))
+        self.stats(cached=hit)
+        if not todo:
+            self.log("所有条目均已有译文，直接打包。", "ok")
+
+        accepted = failed = 0
+        try:
+            if todo:
+                accepted, failed = self._translate(todo, cache, cache_path, parsed)
+        finally:
+            save_cache(cache_path, cache)
+            if self.dict_cache_path and self.dict_cache:
+                save_cache(self.dict_cache_path, self.dict_cache)
+
+        if self.use_dict:
+            self.log("VMCT 词典精确采用 %d 条，查询失败 %d 条。"
+                     % (self.dict_hits, self.dict_miss),
+                     "ok" if self.dict_miss == 0 else "warn")
+
+        self.check_cancel()
+        self.log("翻译完成（成功 %d 条，失败/保留原文 %d 条），开始打包……"
+                 % (accepted, failed), "ok" if failed == 0 else "warn")
+        self.status("重新打包…")
+        out_path = write_jar(self.jar, parsed, self.outdir, self.remove_sig,
+                             source=self.src)
+        self.outpath(str(out_path))
+        self.log("已输出：%s" % out_path, "ok")
+        self.log("缓存文件：%s" % cache_path)
+        self.log("完成。", "ok")
+        self.status("完成 · 输出 %s" % out_path.name)
+        return out_path
+
+    # ---- 步骤 ----
+    def _load_files(self):
+        parsed, existing_zh = {}, {}
+        self.src = JarSource(self.jar)
+        src = self.src
+        for entry in self.entries:
+            try:
+                parsed[entry] = json.loads(src.read(entry).decode("utf-8-sig"))
+            except Exception as exc:
+                self.log("跳过 %s：JSON 解析失败（%s）" % (entry, exc), "warn")
+        for entry in parsed:
+            target = zh_name(entry)
+            if not src.exists(target):
+                continue
+            try:
+                existing_zh[entry] = json.loads(src.read(target).decode("utf-8-sig"))
+            except Exception:
+                existing_zh[entry] = None
+        if not parsed:
+            raise RuntimeError("没有可处理的语言文件")
+        return parsed, existing_zh
+
+    def _reuse_existing(self, parsed, existing_zh):
+        """沿用 jar 内已有中文（zh_cn 等），避免覆盖官方翻译。"""
+        reused = 0
+        for entry, data in parsed.items():
+            old = existing_zh.get(entry)
+            if not isinstance(old, (dict, list)):
+                continue
+            for path, text in iter_strings(data):
+                if not needs_translation(text):
+                    continue
+                value = get_path(old, path)
+                if isinstance(value, str) and value.strip() and CJK_RE.search(value):
+                    set_path(data, path, value)
+                    reused += 1
+                    self.row(entry, path, text, value, "ok")
+        if reused:
+            self.log("沿用 jar 内已有中文：%d 条（保留官方翻译，仅补缺失项）" % reused, "ok")
+        return reused
+
+    def _translate(self, todo, cache, cache_path, parsed):
+        provider_cfg = PROVIDERS.get(self.provider, {})
+        if provider_cfg.get("free"):
+            mode = "free"
+        elif provider_cfg.get("custom_api"):
+            mode = "official"
+        else:
+            mode = "llm"
+
+        if self.use_dict:
+            self.dict_cache_path = self.outdir / "teatool_vmct_cache.json"
+            dict_cache = read_json_file(self.dict_cache_path, {}) if self.resume else {}
+            self.dict_cache = dict_cache if isinstance(dict_cache, dict) else {}
+        else:
+            self.dict_cache_path = None
+            self.dict_cache = {}
+
+        if mode == "llm":
+            self.log("调用 %s 翻译……" % self.provider)
+        elif mode == "free":
+            self.log("使用免费接口：%s" % (self.model or "自动"))
+        else:
+            self.log("使用 %s 官方接口……" % self.provider)
+
+        total = len(todo)
+        done = accepted = failed = 0
+        term_hits = set()
+        for chunk in make_batches(todo, self.batch):
+            self.check_cancel()
+
+            direct = {}
+            vocab = {}
+            if self.use_dict:
+                vocab, miss = self._dict_lookup(chunk)
+                self.dict_miss += miss
+                if self.dict_cache_path:
+                    save_cache(self.dict_cache_path, self.dict_cache)
+
+            llm_jobs = []
+            hint_pairs = []
+            for job in chunk:
+                item = vocab.get(job[3]) or {}
+                exact = item.get("exact") or ""
+                for pair in item.get("hints") or []:
+                    if isinstance(pair, list) and len(pair) == 2:
+                        hint_pairs.append((pair[0], pair[1]))
+                if exact and protected_ok(job[2], exact):
+                    direct[job[3]] = exact
+                else:
+                    llm_jobs.append(job)
+
+            mapping = {}
+            if llm_jobs:
+                if mode == "free":
+                    mapping = self._free_translate(llm_jobs)
+                elif mode == "official":
+                    mapping = self._official_translate(llm_jobs)
+                else:
+                    mapping = self._llm_translate(llm_jobs, hint_pairs, term_hits)
+
+            for entry, path, text, h in chunk:
+                trans = direct.get(h)
+                from_dict = trans is not None
+                if trans is None:
+                    trans = mapping.get(h)
+                if trans is not None and protected_ok(text, trans):
+                    trans = trans.strip()
+                    set_path(parsed[entry], path, trans)
+                    cache[h] = trans
+                    accepted += 1
+                    if from_dict:
+                        self.dict_hits += 1
+                    self.row(entry, path, text, trans, "ok")
+                else:
+                    failed += 1
+                    self.log("保留原文（未获译文或占位符不一致）：%s" % text[:60], "warn")
+                    self.row(entry, path, text, text, "warn")
+            done += len(chunk)
+            self.progress(done, total)
+            self.stats(done=accepted, fail=failed)
+            save_cache(cache_path, cache)
+        return accepted, failed
+
+    # ---- 大模型接口 ----
+    def _llm_translate(self, jobs, hint_pairs, term_hits):
+        """大模型批量翻译；返回 {文本哈希: 译文}。缺失条目单独补译一轮。"""
+        glossary = merge_glossary(self.glossary, hint_pairs)
+        pending = list(jobs)
+        result = {}
+        for _ in range(2):
+            if not pending:
+                break
+            terms = split_terms(glossary, " ".join(j[2] for j in pending), term_hits)
+            items = {}
+            for i, job in enumerate(pending, start=1):
+                items[str(i)] = {"k": ".".join(str(p) for p in job[1]), "t": job[2]}
+            partial = self._translate_chunk(terms, items)
+            next_pending = []
+            for i, job in enumerate(pending, start=1):
+                if i in partial:
+                    result[job[3]] = partial[i]
+                else:
+                    next_pending.append(job)
+            pending = next_pending
+        if pending:
+            self.log("大模型未返回 %d 条译文，已保留原文。" % len(pending), "warn")
+        return result
+
+    def _translate_chunk(self, glossary, items):
+        try:
+            return self._api_request(glossary, items)
+        except Canceled:
+            raise
+        except Exception as exc:
+            self.log("整批失败：%s；改为逐条重试。" % exc, "warn")
+            merged = {}
+            for item_id, item in items.items():
+                self.check_cancel()
+                try:
+                    merged.update(self._api_request(glossary, {item_id: item}))
+                except Canceled:
+                    raise
+                except Exception as exc2:
+                    self.log("条目 %s 翻译失败：%s" % (item_id, exc2), "err")
+            return merged
+
+    def _api_request(self, glossary, items):
+        key = self.key
+        if not key:
+            env = PROVIDERS.get(self.provider, {}).get("env", "")
+            key = os.environ.get(env, "").strip() if env else ""
+        if not key:
+            raise ApiError("未提供 API Key")
+        url = self.base.rstrip("/") + "/chat/completions"
+        payload_obj = {"items": items}
+        if glossary:
+            payload_obj = {"glossary": glossary, "items": items}
+        payload = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": json.dumps(payload_obj, ensure_ascii=False)},
+            ],
+            "temperature": 0.2,
+            "response_format": {"type": "json_object"},
+            "stream": False,
+        }
+        headers = {"Content-Type": "application/json", "Authorization": "Bearer " + key,
+                   "User-Agent": USER_AGENT}
+        expected = set(range(1, len(items) + 1))
+        last_err = None
+        dropped_params = False
+        for attempt in range(4):
+            self.check_cancel()
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            try:
+                req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+                with urllib.request.urlopen(req, timeout=180) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                content = data["choices"][0]["message"]["content"]
+                return parse_translations(content, expected)
+            except urllib.error.HTTPError as exc:
+                detail = exc.read().decode("utf-8", "ignore")[:300]
+                last_err = "HTTP %s %s" % (exc.code, detail)
+                if exc.code in (401, 403):
+                    raise ApiError("鉴权失败（Key 无效或未开通）：" + last_err)
+                if exc.code == 402:
+                    raise ApiError("账号余额不足：" + last_err)
+                low = detail.lower()
+                if exc.code == 400 and not dropped_params and any(
+                        mark in low for mark in ("response_format", "json_object",
+                                                 "json mode", "temperature")):
+                    # 部分模型不支持 JSON 模式或自定义温度，去掉后重试
+                    payload.pop("response_format", None)
+                    payload.pop("temperature", None)
+                    dropped_params = True
+                    self.log("服务商不支持 response_format/temperature，已自动降级重试。", "warn")
+                    continue
+                if exc.code in (429, 500, 502, 503, 504):
+                    time.sleep(min(2 * (attempt + 1), 8))
+                    continue
+                raise ApiError(last_err)
+            except json.JSONDecodeError:
+                last_err = "响应不是合法 JSON"
+            except Exception as exc:
+                last_err = str(exc)
+            time.sleep(min(1.5 * (attempt + 1), 6))
+        raise ApiError("请求失败：" + str(last_err))
+
+    # ---- 免费接口 ----
+    def _free_engines(self):
+        engines = [
+            ("MyMemory", mymemory_engine),
+            ("Google", google_translate),
+            ("Lingva", lingva_translate),
+            ("SimplyTranslate", simplytranslate),
+        ]
+        custom_engine = None
+        url = (self.custom or {}).get("url", "")
+        if url and "{text}" in url:
+            field = (self.custom or {}).get("field") or "translation"
+            custom_engine = ("自定义接口",
+                             lambda text, u=url, f=field: custom_translate(text, u, f))
+        model = self.model or ""
+        if model.startswith("自定义"):
+            return [custom_engine] if custom_engine else []
+        if model.startswith("自动"):
+            return (engines + ([custom_engine] if custom_engine else []))
+        picked = [e for e in engines + ([custom_engine] if custom_engine else [])
+                  if e and e[0] == model]
+        return picked or engines
+
+    def _free_translate(self, jobs):
+        engines = self._free_engines()
+        if not engines:
+            self.log("未配置可用的免费引擎，已跳过翻译。", "warn")
+            return {}
+        dead = set()
+        dead_lock = threading.Lock()
+        current = [self.workers]
+
+        def work(job):
+            text = job[2]
+            for name, func in engines:
+                with dead_lock:
+                    usable = name not in dead
+                if not usable:
+                    continue
+                try:
+                    cand = func(text)
+                except QuotaError as exc:
+                    with dead_lock:
+                        first = name not in dead
+                        dead.add(name)
+                    if first:
+                        self.log("%s：%s，已停用该引擎。" % (name, exc), "warn")
+                    continue
+                except Exception:
+                    continue
+                if cand and protected_ok(text, cand):
+                    return cand
+            return None
+
+        def sequential():
+            out = {}
+            for i, job in enumerate(jobs, start=1):
+                self.check_cancel()
+                self.status("免费接口翻译：%d / %d" % (i, len(jobs)))
+                result = work(job)
+                if result:
+                    out[job[3]] = result
+                if not any(name not in dead for name, _ in engines):
+                    raise RuntimeError("所有免费引擎均不可用")
+                time.sleep(0.15)
+            return out
+
+        def parallel():
+            out = {}
+            state = {"done": 0}
+            lock = threading.Lock()
+
+            def guarded(job):
+                result = work(job)
+                with lock:
+                    state["done"] += 1
+                    self.progress(state["done"], len(jobs))
+                    self.status("免费接口翻译：%d / %d" % (state["done"], len(jobs)))
+                return result
+
+            with ThreadPoolExecutor(max_workers=current[0]) as pool:
+                futures = [pool.submit(guarded, job) for job in jobs]
+                for job, future in zip(jobs, futures):
+                    self.check_cancel()
+                    result = future.result()
+                    if result:
+                        out[job[3]] = result
+            if not any(name not in dead for name, _ in engines):
+                raise RuntimeError("所有免费引擎均不可用")
+            return out
+
+        return parallel() if self.workers > 1 and len(jobs) > 1 else sequential()
+
+    def _official_translate(self, jobs):
+        kind = PROVIDERS[self.provider]["custom_api"]
+        creds = split_credentials(self.key)
+        if not creds:
+            self.log("%s 的 Key 格式不正确（需要 ID:密钥）。" % self.provider, "err")
+            return {}
+        if kind == "baidu":
+            func = lambda text: baidu_translate(text, creds[0], creds[1])   # noqa: E731
+        elif kind == "youdao":
+            func = lambda text: youdao_translate(text, creds[0], creds[1])  # noqa: E731
+        else:
+            func = lambda text: tencent_translate(text, creds[0], creds[1])  # noqa: E731
+        failures = [0]
+        flock = threading.Lock()
+
+        def work(job):
+            text = job[2]
+            try:
+                return func(text)
+            except Exception as exc:
+                with flock:
+                    failures[0] += 1
+                    idx = failures[0]
+                if idx <= 5:
+                    self.log("%s 翻译失败：%s" % (self.provider, exc), "err")
+                if idx > 20 and idx * 2 > len(jobs):
+                    raise RuntimeError("%s 连续失败次数过多，已停止：%s" % (self.provider, exc))
+                return None
+
+        def sequential():
+            out = {}
+            for i, job in enumerate(jobs, start=1):
+                self.check_cancel()
+                self.status("%s 翻译：%d / %d" % (self.provider, i, len(jobs)))
+                result = work(job)
+                if result:
+                    out[job[3]] = result
+                time.sleep(0.12)
+            return out
+
+        def parallel():
+            out = {}
+            state = {"done": 0}
+            lock = threading.Lock()
+
+            def guarded(job):
+                result = work(job)
+                with lock:
+                    state["done"] += 1
+                    self.progress(state["done"], len(jobs))
+                    self.status("%s 翻译：%d / %d"
+                                % (self.provider, state["done"], len(jobs)))
+                return result
+
+            with ThreadPoolExecutor(max_workers=current_workers) as pool:
+                futures = [pool.submit(guarded, job) for job in jobs]
+                for job, future in zip(jobs, futures):
+                    self.check_cancel()
+                    result = future.result()
+                    time.sleep(0.02)
+                    if result:
+                        out[job[3]] = result
+            return out
+
+        current_workers = self.workers
+        return parallel() if current_workers > 1 and len(jobs) > 1 else sequential()
+
+    # ---- VMCT 词典 ----
+    def _dict_lookup(self, chunk):
+        """并发查询词典；返回 {文本哈希: {"exact": 译文, "hints": [[原词, 译词], ...]}}。"""
+        info = {}
+        missed = 0
+        eligible = [
+            job for job in chunk
+            if len(job[2].strip()) <= VMCT_MAX_QUERY
+        ]
+        pending = []
+        for job in eligible:
+            cached = self.dict_cache.get(job[3])
+            if isinstance(cached, dict):
+                info[job[3]] = cached
+            else:
+                pending.append(job)
+        if not pending:
+            return info, 0
+
+        mod_hint = os.path.basename(self.jar).split("-")[0].lower()
+        done = {"n": 0}
+        lock = threading.Lock()
+
+        def query(job):
+            if self.canceled():
+                raise Canceled()
+            text, h = job[2], job[3]
+            results = None
+            for attempt in range(VMCT_RETRY):
+                try:
+                    results = vmct_search(text)
+                    break
+                except Exception:
+                    if attempt + 1 < VMCT_RETRY:
+                        time.sleep(0.6 * (attempt + 1))
+            with lock:
+                done["n"] += 1
+                self.status("查询 VMCT 词典：%d / %d" % (done["n"], len(pending)))
+            if results is None:
+                return h, None, True
+            exact = pick_exact(text, results, mod_hint) or ""
+            hints = [[o, t] for o, t in collect_hints(text, results)]
+            return h, {"exact": exact, "hints": hints}, False
+
+        with ThreadPoolExecutor(max_workers=min(VMCT_WORKERS, max(1, len(pending)))) as pool:
+            for h, value, miss in pool.map(query, pending):
+                if miss:
+                    missed += 1
+                    continue
+                info[h] = value
+                self.dict_cache[h] = value
+        self.check_cancel()
+        return info, missed
+
+
+def _inner_zip_bytes(zf, name, cache):
+    if name not in cache:
+        cache[name] = zf.read(name)
+    return io.BytesIO(cache[name])
+
+
+def _dump_json_bytes(data):
+    """序列化为缩进 2 的 UTF-8 JSON；严格使用 utf-8 编码，避免中文被错误编码。"""
+    return json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8", "strict")
+
+
+def _zip_info(info, name, compress_type):
+    """复制条目元数据（保留时间戳 / 权限位），可替换文件名与压缩方式。"""
+    if info is None:
+        new_info = zipfile.ZipInfo(name, date_time=time.localtime()[:6])
+        new_info.external_attr = 0o644 << 16
+    else:
+        new_info = zipfile.ZipInfo(name, date_time=info.date_time)
+        new_info.external_attr = info.external_attr
+        new_info.create_system = info.create_system
+        new_info.comment = info.comment
+    new_info.compress_type = compress_type
+    return new_info
+
+
+def _nested_changes(changes, prefix):
+    """取出属于某个嵌套 jar 的变更，并去掉前缀。"""
+    cut = len(prefix)
+    return {k[cut:]: v for k, v in changes.items() if k.startswith(prefix)}
+
+
+def _put(zout, info, data):
+    """统一写出条目：先转成 bytes，再一次性写入（避免跨归档复用元数据导致的错位）。"""
+    zout.writestr(info, bytes(data), compress_type=info.compress_type)
+
+
+def rewrite_zip(src, prefix, changes, log=None, order=None, extra=None):
+    """递归重写 zip（含嵌套 jar）；changes 为需替换的条目，extra 为需写入的中文文件。
+
+    路径均为 outer!/inner 虚拟路径。条目顺序、时间戳与压缩方式保持不变。
+    """
+    if order is None:
+        order = [n[len(prefix):] for n in src.order if n.startswith(prefix)]
+        if not order:
+            order = sorted(n[len(prefix):] for n in src.files
+                           if n.startswith(prefix) and "!/" not in n[len(prefix):])
+    extra = dict(extra or {})
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zout:
+        for name in order:
+            full = prefix + name
+            if full not in src.files:
+                continue
+            if name.lower().endswith(".jar") and (
+                    any(k.startswith(full + "!/") for k in changes)
+                    or any(k.startswith(full + "!/") for k in extra)):
+                inner = rewrite_zip(src, full + "!/", changes, log, extra=extra)
+                _put(zout, _zip_info(src.infos.get(full), name, zipfile.ZIP_DEFLATED),
+                     inner.getvalue())
+                continue
+            if full in changes:
+                _put(zout, _zip_info(src.infos.get(full), name, zipfile.ZIP_DEFLATED),
+                     changes[full])
+                continue
+            if full in extra:
+                _put(zout, _zip_info(src.infos.get(full), name, zipfile.ZIP_DEFLATED),
+                     extra.pop(full))
+                continue
+            _put(zout, _zip_info(src.infos.get(full), name, zipfile.ZIP_DEFLATED),
+                 src.read(full))
+        for leftover in list(extra.keys()):
+            if not leftover.startswith(prefix):
+                continue
+            rel = leftover[(len(prefix)):] if prefix else leftover
+            if "!/" in rel:
+                continue
+            payload = extra.pop(leftover)
+            info = zipfile.ZipInfo(rel, date_time=time.localtime()[:6])
+            info.compress_type = zipfile.ZIP_DEFLATED
+            _put(zout, info, payload)
+            if log:
+                log("新增：%s%s" % (prefix, rel), "ok")
+    return buf
+
+
+def _entry_names(src, prefix=""):
+    """按原始顺序列出某个层级的条目名（不含该层级前缀）。"""
+    out = []
+    seen = set()
+    last = ""
+    for full in src.order:
+        if prefix == "":
+            rel = full
+        elif full.startswith(prefix):
+            rel = full[len(prefix):]
+        elif full.startswith(last + "!/") and last:
+            rel = full[(full.index("!/") + 2):]
+        else:
+            last = full if full.lower().endswith(".jar") else last
+            continue
+        if full.lower().endswith(".jar") and ".jar!/" not in full:
+            last = full
+        if rel and "!/" not in rel and rel not in seen:
+            seen.add(rel)
+            out.append(rel)
+    return out
+
+
+def write_jar(jar, parsed, outdir, remove_sig=None, log=None, source=None):
+    """按原 jar 条目重建输出 jar（保留顺序、时间戳）。
+
+    parsed: {entry: 翻译后的 JSON 对象}；已有官方 zh_cn 时尊重其内容并合并译文。
+    先写临时文件并做完整性校验，全部通过后才改名，失败不会留下半成品。
+    source: 可选的已解析 JarSource（避免重复读取同一个 jar）。
+    """
+    stem, ext = os.path.splitext(os.path.basename(jar))
+    outdir = Path(outdir)
+    outdir.mkdir(parents=True, exist_ok=True)
+    remove_sig = set(remove_sig or ())
+
+    # 原 jar 只解析一次，后续全部基于内存条目
+    src = source if isinstance(source, JarSource) else JarSource(jar)
+    infos = [src.infos[name] for name in src.order]
+    original = {name: src.read(name) for name in src.order}
+    comment = src.comment
+    names = set(original) | set(src.files)
+
+    existing_zh = {}
+    for entry in parsed:
+        target = zh_name(entry)
+        if src.exists(target):
+            try:
+                obj = json.loads(src.read(target).decode("utf-8-sig"))
+            except Exception:
+                obj = None
+            if isinstance(obj, (dict, list)):
+                existing_zh[entry] = obj
+            elif log:
+                log("无法解析已有的 %s，将写入新译文。" % target, "warn")
+        elif log:
+            log("将新增 %s（内容与 %s 一致）。" % (target, entry), "info")
+
+    # 语言文件按原文键顺序写入；若已有官方 zh_cn，则用官方文件为底、补上中文译文。
+    # extra 存放需要同步写入（覆盖或新增）的 zh_cn 内容，键为虚拟路径。
+    changes = {}
+    extra = {}
+    for entry in parsed:
+        translated_obj = parsed[entry]
+        originals = original.get(entry)
+        source_obj = None
+        if originals:
+            try:
+                source_obj = json.loads(originals.decode("utf-8-sig"))
+            except Exception:
+                source_obj = None
+        if entry in existing_zh and isinstance(source_obj, dict):
+            base = existing_zh[entry]
+            # 1) 按原文顺序合并出完整对象（含未翻译的原文键）
+            full = merge_by_source(source_obj, translated_obj)
+            # 2) 官方 zh_cn 已有的键保持官方译法，缺失的键按原文顺序补入
+            result = {}
+            _overlay(result, full, base)
+            if log:
+                log("已用官方 %s 作为基底，合并 %d 条中文译文。"
+                    % (zh_name(entry), _count_cjk(translated_obj)), "ok")
+        elif isinstance(source_obj, dict):
+            result = merge_by_source(source_obj, translated_obj)
+        else:
+            result = translated_obj
+            if log:
+                log("没有可读取的原文，直接写入译文：%s" % entry, "warn")
+        entry_data = _dump_json_bytes(result)
+        # 与磁盘上的同名中文文件保持一致，避免出现“英文中文不同步”的模组
+        sub = entry.split("!/")
+        if sub[-1].lower().startswith("zh"):
+            # 选中的本身就是中文文件：只写自身，不再派生新的中文文件
+            changes[entry] = entry_data
+            continue
+        target = "!/".join(sub[:-1] + [zh_name(sub[-1])]) if len(sub) > 1 else zh_name(entry)
+        if target != entry and target not in parsed:
+            if target not in names:
+                if log:
+                    log("新增：%s（内容与 %s 一致）" % (target, entry), "ok")
+                names.add(target)
+            extra[target] = entry_data
+        changes[entry] = entry_data
+
+    # 签名文件：用户确认删除的，以及 MANIFEST 中登记的可选签名
+    bounces = set()
+    for name in remove_sig:
+        if name in names:
+            if log:
+                log("删除签名文件：%s" % name, "warn")
+            bounces.add(name)
+    manifest = original.get("META-INF/MANIFEST.MF", b"")
+    for name in re.findall(rb"META-INF/[^:\r\n]+?\.(?:SF|RSA|DSA|EC)", manifest, re.I):
+        try:
+            text = name.decode("ascii")
+        except Exception:
+            continue
+        if text in names:
+            bounces.add(text)
+    bounces.discard("META-INF/MANIFEST.MF")
+
+    out_path = unique_path(outdir, "%s-zhcn%s" % (stem, ext))
+    fd, tmp = tempfile.mkstemp(prefix="teatool-", suffix=".jar.tmp", dir=str(outdir))
+    os.close(fd)
+    try:
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zout:
+            for info in infos:
+                name = info.filename
+                if name in bounces:
+                    continue
+                in_scope = any(k.startswith(name + "!/") for k in changes) or \
+                    any(k.startswith(name + "!/") for k in extra)
+                if name.lower().endswith(".jar") and in_scope:
+                    inner = rewrite_zip(src, name + "!/", changes, log, extra=extra)
+                    _put(zout, _zip_info(info, name, zipfile.ZIP_DEFLATED), inner.getvalue())
+                    continue
+                if name in changes:
+                    if name in extra:
+                        # 已有官方 zh_cn 且未显式选中：写入原文件，并同步更新中文文件
+                        _put(zout, _zip_info(info, name, info.compress_type),
+                             original[name])
+                        zh_payload = extra.pop(name)
+                        _put(zout, _zip_info(info, name, zipfile.ZIP_DEFLATED), zh_payload)
+                        if log:
+                            log("已更新 %s 的中文内容，并保留其英文字符串文件。" % name, "ok")
+                        continue
+                    _put(zout, _zip_info(info, name, info.compress_type), changes[name])
+                    continue
+                if name in extra:
+                    payload = extra.pop(name)
+                    _put(zout, _zip_info(info, name, zipfile.ZIP_DEFLATED), payload)
+                    if log:
+                        log("已更新中文文件：%s" % name, "ok")
+                    continue
+                _put(zout, info, original[name])
+            for leftover, payload in extra.items():
+                if "!/" in leftover:
+                    continue
+                info = zipfile.ZipInfo(leftover, date_time=time.localtime()[:6])
+                info.compress_type = zipfile.ZIP_DEFLATED
+                info.external_attr = 0o644 << 16
+                _put(zout, info, payload)
+            if comment:
+                zout.comment = comment
+        # 完整性校验：能打开、条目齐全、语言文件可解析
+        with zipfile.ZipFile(tmp) as check:
+            bad = check.testzip()
+            if bad:
+                raise RuntimeError("输出 jar 校验失败：%s" % bad)
+            outer_names = set(check.namelist())
+            for entry in parsed:
+                if "!/" not in entry and entry not in outer_names:
+                    raise RuntimeError("输出 jar 缺少条目：%s" % entry)
+        # 嵌套条目（含嵌套 jar 内文件）再校验一次
+        if any("!/" in e for e in parsed):
+            with open(tmp, "rb") as fh:
+                out_src = JarSource.from_bytes(fh.read())
+            for entry in parsed:
+                if not out_src.exists(entry):
+                    raise RuntimeError("输出 jar 缺少条目：%s" % entry)
+        os.replace(tmp, out_path)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+    return out_path
+
+
+# ---------------------------------------------------------------- Python 界面
+
+def _boot_tk():
+    global tk, ttk, filedialog, messagebox
+    import tkinter as tk
+    from tkinter import filedialog, messagebox, ttk
+
+
+class App(object):
     def __init__(self):
-        super().__init__()
-        self.title("teatool · MC 模组 jar 汉化器（DeepSeek / 千问 / Kimi / 元宝 / 免费）")
-        self.geometry("1100x870")
-        self.minsize(960, 740)
-        self.configure(bg=BG)
-        self.columnconfigure(0, weight=1)
-        self.rowconfigure(1, weight=1)
+        _boot_tk()
+        self.root = tk.Tk()
+        self.root.title("teatool · MC 模组 jar 汉化器（DeepSeek / 千问 / Kimi / 元宝 / 免费）")
+        self.root.geometry("1100x870")
+        self.root.minsize(960, 740)
+        self.root.configure(bg=BG)
+        self.root.columnconfigure(0, weight=1)
+        self.root.rowconfigure(1, weight=1)
 
         self.q = queue.Queue()
         self.lang_entries = []
         self.cancel_event = threading.Event()
         self.running = False
+        self.translator = None
 
         self.var_jar = tk.StringVar()
         self.var_key = tk.StringVar()
@@ -606,6 +1882,8 @@ class App(tk.Tk):
         self.var_model = tk.StringVar(value="deepseek-chat")
         self.var_base = tk.StringVar(value="https://api.deepseek.com")
         self.var_batch = tk.IntVar(value=100)
+        self.var_workers = tk.IntVar(value=1)
+        self.var_resume = tk.BooleanVar(value=True)
         self.var_glossary = tk.StringVar()
         self.var_outdir = tk.StringVar()
         self.var_use_dict = tk.BooleanVar(value=True)
@@ -631,17 +1909,20 @@ class App(tk.Tk):
         self._setup_style()
         self._build_ui()
         self._load_config()
-        self.after(100, self._poll)
-        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.root.after(100, self._poll)
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
         env_name = PROVIDERS.get(self.var_provider.get(), {}).get("env", "")
         if not self.var_key.get().strip() and env_name and os.environ.get(env_name):
             self.log("检测到环境变量 %s：API Key 留空时将直接使用它。" % env_name)
         self.log("API Key 不会被内置，请在此窗口填写；勾选“记住”可保存到本机配置。")
 
+    def mainloop(self):
+        self.root.mainloop()
+
     # ---------------- 样式 ----------------
     def _setup_style(self):
-        style = ttk.Style(self)
+        style = ttk.Style(self.root)
         try:
             style.theme_use("clam")
         except tk.TclError:
@@ -679,7 +1960,7 @@ class App(tk.Tk):
         style.configure("Treeview.Heading", background="#eef1f9", foreground=MUTED,
                         font=("Microsoft YaHei UI", 9, "bold"), padding=5)
         style.map("Treeview", background=[("selected", "#dbe4ff")], foreground=[("selected", TEXT)])
-        self.option_add("*TCombobox*Listbox.font", ("Microsoft YaHei UI", 9))
+        self.root.option_add("*TCombobox*Listbox.font", ("Microsoft YaHei UI", 9))
 
     # ---------------- 界面 ----------------
     def _card(self, parent, title):
@@ -695,8 +1976,7 @@ class App(tk.Tk):
                  font=("Segoe UI", 17, "bold")).pack(anchor="w", padx=10, pady=(0, 6))
 
     def _build_ui(self):
-        # 顶部标题栏
-        header = tk.Frame(self, bg=HEADER)
+        header = tk.Frame(self.root, bg=HEADER)
         header.grid(row=0, column=0, sticky="ew")
         header.columnconfigure(0, weight=1)
         tk.Label(header, text="teatool", bg=HEADER, fg="#ffffff",
@@ -707,7 +1987,7 @@ class App(tk.Tk):
         tk.Label(header, text="  本地运行 · API Key 不内置  ", bg="#24365c", fg="#c7d4ee",
                  font=("Microsoft YaHei UI", 8)).grid(row=0, column=1, rowspan=2, sticky="e", padx=16)
 
-        body = ttk.Frame(self)
+        body = ttk.Frame(self.root)
         body.grid(row=1, column=0, sticky="nsew", padx=12, pady=(10, 6))
         body.columnconfigure(0, weight=5, uniform="cols")
         body.columnconfigure(1, weight=6, uniform="cols")
@@ -717,7 +1997,6 @@ class App(tk.Tk):
         left.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
         left.columnconfigure(0, weight=1)
 
-        # 卡片 1：文件
         c1 = self._card(left, "① 选择 jar 与语言文件")
         c1.grid(row=0, column=0, sticky="ew")
         c1.columnconfigure(1, weight=1)
@@ -748,7 +2027,6 @@ class App(tk.Tk):
         ttk.Label(c1, textvariable=self.var_langsel, foreground=MUTED).grid(
             row=2, column=0, columnspan=4, sticky="w", pady=(6, 0))
 
-        # 卡片 2：输出
         c2 = self._card(left, "② 输出与术语")
         c2.grid(row=1, column=0, sticky="ew", pady=(10, 0))
         c2.columnconfigure(1, weight=1)
@@ -764,7 +2042,6 @@ class App(tk.Tk):
         ttk.Label(c2, text="术语表格式：每行 英文=中文，例如 Waypoint=路径点",
                   foreground=MUTED).grid(row=2, column=0, columnspan=3, sticky="w", pady=(6, 0))
 
-        # 卡片 3：接口
         c3 = self._card(left, "③ 模型接口")
         c3.grid(row=2, column=0, sticky="ew", pady=(10, 0))
         c3.columnconfigure(1, weight=1)
@@ -794,17 +2071,26 @@ class App(tk.Tk):
         ttk.Label(c3, text="Base URL").grid(row=3, column=0, sticky="w", pady=(8, 0))
         self.ent_base = ttk.Entry(c3, textvariable=self.var_base)
         self.ent_base.grid(row=3, column=1, columnspan=3, sticky="ew", padx=6, pady=(8, 0))
+        ttk.Label(c3, text="并发").grid(row=4, column=0, sticky="w", pady=(8, 0))
+        ttk.Spinbox(c3, from_=1, to=8, increment=1, width=6,
+                    textvariable=self.var_workers).grid(row=4, column=1, sticky="w",
+                                                        padx=6, pady=(8, 0))
+        ttk.Label(c3, text="（免费 / 官方接口的并发线程数，大模型固定顺序请求）",
+                  foreground=MUTED).grid(row=4, column=2, columnspan=2, sticky="w", pady=(8, 0))
         ttk.Checkbutton(c3, text="使用 VMCT 词典（dict.vmct.top）作术语参考",
                         style="Card.TCheckbutton",
                         variable=self.var_use_dict).grid(
-            row=4, column=0, columnspan=4, sticky="w", pady=(8, 0))
+            row=5, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        ttk.Checkbutton(c3, text="断点续跑（复用词典缓存）", style="Card.TCheckbutton",
+                        variable=self.var_resume).grid(row=5, column=2, columnspan=2,
+                                                       sticky="w", pady=(8, 0))
         ttk.Label(c3, text="精确命中直接采用，其余作为术语提示；结果会缓存，首次查询较慢。",
-                  foreground=MUTED).grid(row=5, column=0, columnspan=4, sticky="w", pady=(4, 0))
+                  foreground=MUTED).grid(row=6, column=0, columnspan=4, sticky="w", pady=(4, 0))
         self.api_hint = ttk.Label(c3, textvariable=self.var_api_hint, foreground=MUTED)
-        self.api_hint.grid(row=6, column=0, columnspan=4, sticky="w", pady=(8, 0))
+        self.api_hint.grid(row=7, column=0, columnspan=4, sticky="w", pady=(8, 0))
 
         self.custom_frame = ttk.Frame(c3, style="Card.TFrame")
-        self.custom_frame.grid(row=7, column=0, columnspan=4, sticky="ew", pady=(6, 0))
+        self.custom_frame.grid(row=8, column=0, columnspan=4, sticky="ew", pady=(6, 0))
         self.custom_frame.columnconfigure(1, weight=1)
         ttk.Label(self.custom_frame, text="URL 模板").grid(row=0, column=0, sticky="w")
         ttk.Entry(self.custom_frame, textvariable=self.var_free_url).grid(
@@ -816,7 +2102,6 @@ class App(tk.Tk):
                   foreground=MUTED).grid(row=2, column=0, columnspan=2, sticky="w", pady=(4, 0))
         self.custom_frame.grid_remove()
 
-        # 右侧：统计 + 标签页
         right = ttk.Frame(body)
         right.grid(row=0, column=1, sticky="nsew")
         right.columnconfigure(0, weight=1)
@@ -868,8 +2153,7 @@ class App(tk.Tk):
         self.tree.configure(yscrollcommand=sb3.set, xscrollcommand=sbx2.set)
         self.tree.tag_configure("warn", foreground=WARN_COLOR)
 
-        # 操作栏
-        bar = tk.Frame(self, bg=BG)
+        bar = tk.Frame(self.root, bg=BG)
         bar.grid(row=2, column=0, sticky="ew", padx=12, pady=(0, 6))
         bar.columnconfigure(3, weight=1)
         self.btn_start = ttk.Button(bar, text="开始汉化", style="Accent.TButton", command=self._start)
@@ -885,8 +2169,7 @@ class App(tk.Tk):
         self.progress.grid(row=0, column=3, sticky="ew", padx=(12, 8))
         ttk.Label(bar, textvariable=self.var_percent, style="Bar.TLabel").grid(row=0, column=4)
 
-        # 状态栏
-        status_bar = tk.Frame(self, bg="#e4e9f5")
+        status_bar = tk.Frame(self.root, bg="#e4e9f5")
         status_bar.grid(row=3, column=0, sticky="ew")
         status_bar.columnconfigure(0, weight=1)
         tk.Label(status_bar, textvariable=self.var_status, bg="#e4e9f5", fg=MUTED,
@@ -978,7 +2261,11 @@ class App(tk.Tk):
             messagebox.showinfo("提示", "输出目录尚不存在。")
             return
         try:
-            os.startfile(folder)
+            if hasattr(os, "startfile"):
+                os.startfile(folder)
+            else:
+                import subprocess
+                subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", folder])
         except Exception as exc:
             messagebox.showerror("错误", str(exc))
 
@@ -993,10 +2280,7 @@ class App(tk.Tk):
             messagebox.showerror("错误", "jar 文件不存在：\n" + jar)
             return
         try:
-            with zipfile.ZipFile(jar) as zf:
-                candidates = [n for n in zf.namelist() if is_lang_entry(n)]
-                nested = nested_lang_entries(zf)
-                candidates.extend(nested)
+            candidates, nested = scan_lang_entries(jar)
         except Exception as exc:
             messagebox.showerror("错误", "无法打开 jar：\n%s" % exc)
             return
@@ -1004,7 +2288,7 @@ class App(tk.Tk):
         for n in candidates:
             self.lang_list.insert("end", n)
         for i, n in enumerate(candidates):
-            if posix_base(n).lower() in ("en-us.json", "en_us.json"):
+            if is_english_entry(n):
                 self.lang_list.selection_set(i)
         if not candidates:
             self.log("未在 jar 中找到语言文件（assets/*/lang/*.json）。", "warn")
@@ -1021,11 +2305,19 @@ class App(tk.Tk):
         if not isinstance(cfg, dict):
             return
         self.var_remember.set(bool(cfg.get("remember", True)))
-        self.var_batch.set(int(cfg.get("batch_size", 100)))
+        try:
+            self.var_batch.set(int(cfg.get("batch_size", 100)))
+        except Exception:
+            self.var_batch.set(100)
+        try:
+            self.var_workers.set(int(cfg.get("workers", 1)))
+        except Exception:
+            self.var_workers.set(1)
+        self.var_resume.set(bool(cfg.get("resume", True)))
         self.var_glossary.set(cfg.get("glossary_file", ""))
         self.var_use_dict.set(bool(cfg.get("use_dict", True)))
         self.var_free_url.set(cfg.get("free_url", ""))
-        self.var_free_field.set(cfg.get("free_field", "translation"))
+        self.var_free_field.set(cfg.get("free_field", "translation") or "translation")
 
         saved_providers = cfg.get("providers")
         if isinstance(saved_providers, dict):
@@ -1037,7 +2329,6 @@ class App(tk.Tk):
                     "model": saved.get("model") or item["models"][0],
                 }
         else:
-            # 旧版单接口配置迁移到 DeepSeek
             self.provider_data["DeepSeek"] = {
                 "api_key": cfg.get("api_key", ""),
                 "base_url": cfg.get("base_url") or PROVIDERS["DeepSeek"]["base"],
@@ -1070,6 +2361,8 @@ class App(tk.Tk):
             },
             "remember": remember,
             "batch_size": int(self.var_batch.get() or 100),
+            "workers": int(self.var_workers.get() or 1),
+            "resume": bool(self.var_resume.get()),
             "glossary_file": self.var_glossary.get().strip(),
             "use_dict": bool(self.var_use_dict.get()),
             "free_url": self.var_free_url.get().strip(),
@@ -1094,6 +2387,7 @@ class App(tk.Tk):
 
     def _poll(self):
         try:
+            rows = 0
             while True:
                 msg = self.q.get_nowait()
                 kind = msg[0]
@@ -1117,8 +2411,10 @@ class App(tk.Tk):
                         self.var_stat_fail.set(str(stats["fail"]))
                 elif kind == "row":
                     _, file_name, key, src, dst, level = msg
-                    self.tree.insert("", "end", values=(file_name, key, src, dst),
-                                     tags=("warn",) if level == "warn" else ())
+                    if rows < 500:
+                        self.tree.insert("", "end", values=(file_name, key, src, dst),
+                                         tags=("warn",) if level == "warn" else ())
+                        rows += 1
                 elif kind == "status":
                     self.var_status.set(msg[1])
                 elif kind == "outpath":
@@ -1127,7 +2423,7 @@ class App(tk.Tk):
                     self._set_running(False)
         except queue.Empty:
             pass
-        self.after(100, self._poll)
+        self.root.after(120, self._poll)
 
     def _set_running(self, running):
         self.running = running
@@ -1150,9 +2446,9 @@ class App(tk.Tk):
         pcfg = PROVIDERS.get(provider, {})
         is_free = bool(pcfg.get("free"))
         env_name = pcfg.get("env", "")
+        model = self.var_model.get().strip() or pcfg["models"][0]
         if is_free:
             key = ""
-            model = self.var_model.get().strip() or pcfg["models"][0]
             base = ""
         else:
             key = self.var_key.get().strip() or (os.environ.get(env_name, "").strip() if env_name else "")
@@ -1160,20 +2456,23 @@ class App(tk.Tk):
                 hint = "（或设置环境变量 %s）" % env_name if env_name else ""
                 messagebox.showwarning("提示", "请填写 %s 的 API Key%s。" % (provider, hint))
                 return
-            model = self.var_model.get().strip() or pcfg["models"][0]
             base = self.var_base.get().strip() or pcfg.get("base", "")
         custom = {
             "url": self.var_free_url.get().strip(),
             "field": self.var_free_field.get().strip() or "translation",
         }
-        if is_free and model == "自定义接口":
-            if not custom["url"] or "{text}" not in custom["url"]:
-                messagebox.showwarning("提示", "自定义接口需要在 URL 模板中包含 {text} 占位符。")
-                return
+        if is_free and model == "自定义接口" and (
+                not custom["url"] or "{text}" not in custom["url"]):
+            messagebox.showwarning("提示", "自定义接口需要在 URL 模板中包含 {text} 占位符。")
+            return
         try:
             batch = max(1, int(self.var_batch.get()))
         except Exception:
             batch = 100
+        try:
+            workers = max(1, min(8, int(self.var_workers.get())))
+        except Exception:
+            workers = 1
         outdir = Path(self.var_outdir.get().strip() or os.path.dirname(jar))
         try:
             outdir.mkdir(parents=True, exist_ok=True)
@@ -1185,26 +2484,13 @@ class App(tk.Tk):
         gpath = self.var_glossary.get().strip()
         if gpath:
             try:
-                for line in Path(gpath).read_text(encoding="utf-8-sig").splitlines():
-                    line = line.strip()
-                    if not line or line.startswith("#") or "=" not in line:
-                        continue
-                    a, b = line.split("=", 1)
-                    if a.strip() and b.strip():
-                        glossary[a.strip()] = b.strip()
+                glossary = load_glossary(gpath)
             except Exception as exc:
                 messagebox.showerror("错误", "术语表读取失败：%s" % exc)
                 return
 
+        sig = signature_entries(jar)
         remove_sig = set()
-        try:
-            with zipfile.ZipFile(jar) as zf:
-                sig = [
-                    n for n in zf.namelist()
-                    if n.startswith("META-INF/") and n.upper().endswith((".SF", ".RSA", ".DSA", ".EC"))
-                ]
-        except Exception:
-            sig = []
         if sig:
             ok = messagebox.askyesno(
                 "发现签名文件",
@@ -1246,12 +2532,14 @@ class App(tk.Tk):
             self.log("已启用 VMCT 词典术语参考（dict.vmct.top）。")
 
         args = (jar, selected, key, base, model, batch, glossary, outdir, remove_sig,
-                use_dict, provider, custom)
+                use_dict, provider, custom, workers)
         threading.Thread(target=self._worker, args=args, daemon=True).start()
 
     def _cancel(self):
         if self.running:
             self.cancel_event.set()
+            if self.translator is not None:
+                self.translator.stop()
             self.log("已请求取消，将在当前批次结束后停止……", "warn")
 
     def _on_close(self):
@@ -1259,495 +2547,50 @@ class App(tk.Tk):
             if not messagebox.askyesno("退出", "任务仍在运行，确定要退出吗？"):
                 return
             self.cancel_event.set()
-        self.destroy()
+            if self.translator is not None:
+                self.translator.stop()
+        self.root.destroy()
 
     # ---------------- 后台任务 ----------------
     def _worker(self, jar, entries, key, base, model, batch, glossary, outdir, remove_sig,
-                use_dict, provider="DeepSeek", custom=None):
+                use_dict, provider="DeepSeek", custom=None, workers=1, resume=True):
+        tr = self.translator = Translator(
+            jar, entries, key=key, base=base, model=model,
+            batch=batch if not PROVIDERS.get(provider, {}).get("free") else 1,
+            glossary=glossary, outdir=outdir, remove_sig=remove_sig,
+            use_dict=use_dict, provider=provider, custom=custom,
+            resume=resume, workers=workers)
+        tr.log = self.log
+        tr.status = lambda msg: self.q.put(("status", msg))
+        tr.stats = lambda **fields: self.q.put(("stats", fields))
+        tr.progress = lambda done, total: self.q.put(("progress", done, total))
+        tr.row = self._emit_row
+        tr.outpath = lambda path: self.q.put(("outpath", path))
+        tr.cancels = self.cancel_event
+        tr.canceled = self.cancel_event.is_set
         try:
-            self._run(jar, entries, key, base, model, batch, glossary, outdir, remove_sig,
-                      use_dict, provider, custom)
+            tr.run()
         except Canceled:
-            self.log("任务已取消。", "warn")
+            self.log("任务已取消（已翻译的结果已写入缓存，下次可继续）。", "warn")
             self.q.put(("status", "已取消"))
         except Exception as exc:
             self.log("错误：%s" % exc, "err")
             self.q.put(("status", "出错：%s" % exc))
         finally:
+            self.translator = None
             self.q.put(("done",))
 
     def _emit_row(self, entry, path, src, dst, level):
         key = ".".join(str(p) for p in path)
         self.q.put(("row", modid_of(entry), key, src, dst, level))
 
-    def _run(self, jar, entries, key, base, model, batch, glossary, outdir, remove_sig,
-             use_dict=True, provider="DeepSeek", custom=None):
-        self.q.put(("status", "解析语言文件…"))
-        # 1. 解析语言文件（同时读取 jar 内已有的中文翻译）
-        parsed = {}
-        existing_zh = {}
-        with zipfile.ZipFile(jar) as zf:
-            for entry in entries:
-                try:
-                    raw = read_entry(zf, entry).decode("utf-8-sig")
-                    parsed[entry] = json.loads(raw)
-                except Exception as exc:
-                    self.log("跳过 %s：JSON 解析失败（%s）" % (entry, exc), "warn")
-            for entry in parsed:
-                target = zh_name(entry)
-                if entry_exists(zf, target):
-                    try:
-                        existing_zh[entry] = json.loads(read_entry(zf, target).decode("utf-8-sig"))
-                    except Exception:
-                        existing_zh[entry] = None
 
-        if not parsed:
-            self.log("没有可处理的语言文件。", "err")
-            self.q.put(("status", "没有可处理的语言文件"))
-            return
-
-        # 沿用 jar 内已有中文，避免覆盖官方翻译
-        reused = 0
-        for entry, data in parsed.items():
-            old = existing_zh.get(entry)
-            if not isinstance(old, dict):
-                continue
-            for path, text in iter_strings(data):
-                if not needs_translation(text):
-                    continue
-                value = get_path(old, path)
-                if isinstance(value, str) and value.strip():
-                    set_path(data, path, value)
-                    reused += 1
-                    self._emit_row(entry, path, text, value, "ok")
-        if reused:
-            self.log("沿用 jar 内已有中文：%d 条（保留官方翻译，仅补缺失项）" % reused, "ok")
-
-        jobs = []
-        for entry, data in parsed.items():
-            for path, text in iter_strings(data):
-                if needs_translation(text):
-                    jobs.append((entry, path, text))
-        self.log("待翻译条目：%d 条" % len(jobs))
-        self.q.put(("stats", {"todo": len(jobs), "cached": 0, "done": 0, "fail": 0}))
-        if not jobs:
-            self.log("所有条目均已有中文，直接打包。", "warn")
-
-        cache_path = outdir / "teatool_cache.json"
-        cache = read_json_file(cache_path, {})
-        if not isinstance(cache, dict):
-            cache = {}
-
-        todo = []
-        hit = 0
-        filled = {}
-        for entry, path, text in jobs:
-            h = sha1(text)
-            if h in cache:
-                set_path(parsed[entry], path, cache[h])
-                hit += 1
-                filled.setdefault(entry, []).append((path, cache[h]))
-                self._emit_row(entry, path, text, cache[h], "ok")
-            else:
-                todo.append((entry, path, text, h))
-        self.log("缓存命中：%d 条；需调用 API：%d 条" % (hit, len(todo)))
-        self.q.put(("stats", {"cached": hit}))
-
-        # 2. 分批翻译（可选 VMCT 词典术语参考）
-        self.q.put(("status", "调用 %s 翻译…" % provider))
-        dict_cache_path = outdir / "teatool_vmct_cache.json"
-        dict_cache = read_json_file(dict_cache_path, {}) if use_dict else {}
-        if not isinstance(dict_cache, dict):
-            dict_cache = {}
-        mod_hint = os.path.basename(jar).split("-")[0].lower()
-        dict_hit = 0
-        dict_miss = 0
-        total = len(todo)
-        done = 0
-        accepted = 0
-        failed = 0
-        for chunk in make_batches(todo, batch):
-            if self.cancel_event.is_set():
-                save_cache(cache_path, cache)
-                raise Canceled()
-
-            vocab = {}
-            if use_dict:
-                vocab, miss = self._dict_lookup(chunk, dict_cache, mod_hint)
-                dict_miss += miss
-                save_cache(dict_cache_path, dict_cache)
-
-            direct = {}
-            llm_jobs = []
-            hint_pairs = []
-            for job in chunk:
-                item = vocab.get(job[3]) or {}
-                exact = item.get("exact") or ""
-                for pair in item.get("hints") or []:
-                    if isinstance(pair, list) and len(pair) == 2:
-                        hint_pairs.append((pair[0], pair[1]))
-                if exact and protected_ok(job[2], exact):
-                    direct[job[3]] = exact
-                else:
-                    llm_jobs.append(job)
-
-            llm_trans = {}
-            if llm_jobs:
-                if PROVIDERS.get(provider, {}).get("free"):
-                    mapping = self._free_translate(llm_jobs, model, custom)
-                elif PROVIDERS.get(provider, {}).get("custom_api"):
-                    mapping = self._official_translate(provider, key, llm_jobs)
-                else:
-                    batch_glossary = merge_glossary(glossary, hint_pairs)
-                    items = {}
-                    for i, (_, path, text, _) in enumerate(llm_jobs, start=1):
-                        items[str(i)] = {"k": ".".join(str(p) for p in path), "t": text}
-                    mapping = self._translate_chunk(key, base, model, batch_glossary, items)
-                for i, job in enumerate(llm_jobs, start=1):
-                    if i in mapping:
-                        llm_trans[job[3]] = mapping[i]
-
-            for entry, path, text, h in chunk:
-                trans = direct.get(h)
-                if trans is None:
-                    trans = llm_trans.get(h)
-                if trans is not None and protected_ok(text, trans):
-                    set_path(parsed[entry], path, trans)
-                    cache[h] = trans
-                    filled.setdefault(entry, []).append((path, trans))
-                    accepted += 1
-                    if h in direct:
-                        dict_hit += 1
-                    self._emit_row(entry, path, text, trans, "ok")
-                else:
-                    failed += 1
-                    self.log("保留原文（未获译文或占位符不一致）：%s" % text[:60], "warn")
-                    self._emit_row(entry, path, text, text, "warn")
-            done += len(chunk)
-            self.q.put(("progress", done, total))
-            self.q.put(("stats", {"done": accepted, "fail": failed}))
-            save_cache(cache_path, cache)
-
-        if use_dict:
-            self.log("VMCT 词典精确采用 %d 条，查询失败 %d 条。" % (dict_hit, dict_miss),
-                     "ok" if dict_miss == 0 else "warn")
-
-        # 3. 重新打包
-        self.log("翻译完成（失败/保留原文 %d 条），开始打包……" % failed,
-                 "ok" if failed == 0 else "warn")
-        self.q.put(("status", "重新打包…"))
-        out_path = self._write_jar(jar, parsed, outdir, remove_sig, filled)
-        self.q.put(("outpath", str(out_path)))
-        self.log("已输出：%s" % out_path, "ok")
-        self.log("缓存文件：%s" % cache_path)
-        self.log("完成。", "ok")
-        self.q.put(("status", "完成 · 输出 %s" % out_path.name))
-
-    # ---------------- 免费 / 官方免费额度接口 ----------------
-    def _free_engines(self, model, custom):
-        engines = [
-            ("MyMemory", mymemory_engine),
-            ("Google", google_translate),
-            ("Lingva", lingva_translate),
-            ("SimplyTranslate", simplytranslate),
-        ]
-        custom_engine = None
-        url = (custom or {}).get("url", "")
-        if url and "{text}" in url:
-            field = (custom or {}).get("field") or "translation"
-            custom_engine = ("自定义接口",
-                             lambda text, u=url, f=field: custom_translate(text, u, f))
-        if model.startswith("自定义"):
-            return [custom_engine] if custom_engine else []
-        if model.startswith("自动"):
-            return ([custom_engine] if custom_engine else []) + engines
-        for engine in engines + ([custom_engine] if custom_engine else []):
-            if engine and engine[0] == model:
-                return [engine]
-        return engines
-
-    def _free_translate(self, jobs, model="", custom=None):
-        engines = self._free_engines(model, custom or {})
-        if not engines:
-            self.log("未配置可用的免费引擎，已跳过翻译。", "warn")
-            return {}
-        out = {}
-        dead = set()
-        total = len(jobs)
-        for i, (_, _, text, _) in enumerate(jobs, start=1):
-            if self.cancel_event.is_set():
-                raise Canceled()
-            self.q.put(("status", "免费接口翻译：%d / %d" % (i, total)))
-            trans = None
-            for name, func in engines:
-                if name in dead:
-                    continue
-                try:
-                    cand = func(text)
-                except QuotaError as exc:
-                    dead.add(name)
-                    self.log("%s：%s，已停用该引擎。" % (name, exc), "warn")
-                    continue
-                except Exception:
-                    continue
-                if cand and protected_ok(text, cand) and CJK_RE.search(cand):
-                    trans = cand
-                    break
-            if trans:
-                out[i] = trans
-            time.sleep(0.15)
-        return out
-
-    def _official_translate(self, provider, key, jobs):
-        kind = PROVIDERS[provider]["custom_api"]
-        creds = split_credentials(key)
-        if not creds:
-            self.log("%s 的 Key 格式不正确（需要 ID:密钥）。" % provider, "err")
-            return {}
-        if kind == "baidu":
-            func = lambda text: baidu_translate(text, creds[0], creds[1])
-        elif kind == "youdao":
-            func = lambda text: youdao_translate(text, creds[0], creds[1])
-        else:
-            func = lambda text: tencent_translate(text, creds[0], creds[1])
-        out = {}
-        failures = 0
-        total = len(jobs)
-        for i, (_, _, text, _) in enumerate(jobs, start=1):
-            if self.cancel_event.is_set():
-                raise Canceled()
-            self.q.put(("status", "%s 翻译：%d / %d" % (provider, i, total)))
-            try:
-                trans = func(text)
-                if trans and protected_ok(text, trans) and CJK_RE.search(trans):
-                    out[i] = trans
-                else:
-                    failures += 1
-            except Exception as exc:
-                failures += 1
-                if failures <= 5:
-                    self.log("%s 翻译失败：%s" % (provider, exc), "err")
-            time.sleep(0.12)
-        return out
-
-    # ---------------- VMCT 词典 ----------------
-    def _dict_lookup(self, chunk, dict_cache, mod_hint):
-        """逐条查询词典；返回 {文本哈希: {"exact": 译文, "hints": [[原词, 译词], ...]}}。"""
-        info = {}
-        missed = 0
-        eligible = [
-            (i, job) for i, job in enumerate(chunk, start=1)
-            if len(job[2].strip()) <= VMCT_MAX_QUERY
-        ]
-        for n, (_, job) in enumerate(eligible, start=1):
-            if self.cancel_event.is_set():
-                raise Canceled()
-            text = job[2]
-            h = job[3]
-            cached = dict_cache.get(h)
-            if cached is None:
-                self.q.put(("status", "查询 VMCT 词典：%d / %d" % (n, len(eligible))))
-                results = None
-                for attempt in range(2):
-                    try:
-                        results = vmct_search(text)
-                        break
-                    except Exception:
-                        if attempt == 0:
-                            time.sleep(0.5)
-                if results is None:
-                    missed += 1
-                    cached = None
-                else:
-                    exact = pick_exact(text, results, mod_hint) or ""
-                    hints = [[o, t] for o, t in collect_hints(text, results)]
-                    cached = {"exact": exact, "hints": hints}
-                    dict_cache[h] = cached
-                time.sleep(0.15)
-            if cached:
-                info[h] = cached
-        return info, missed
-
-    # ---------------- API ----------------
-    def _translate_chunk(self, key, base, model, glossary, items):
-        try:
-            return self._api_request(key, base, model, glossary, items)
-        except Canceled:
-            raise
-        except Exception as exc:
-            self.log("整批失败：%s；改为逐条重试。" % exc, "warn")
-            merged = {}
-            for item_id, item in items.items():
-                if self.cancel_event.is_set():
-                    raise Canceled()
-                try:
-                    merged.update(self._api_request(key, base, model, glossary, {item_id: item}))
-                except Canceled:
-                    raise
-                except Exception as exc2:
-                    self.log("条目 %s 翻译失败：%s" % (item_id, exc2), "err")
-            return merged
-
-    def _api_request(self, key, base, model, glossary, items):
-        url = base.rstrip("/") + "/chat/completions"
-        payload_obj = {"items": items}
-        if glossary:
-            payload_obj = {"glossary": glossary, "items": items}
-        payload = {
-            "model": model,
-            "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": json.dumps(payload_obj, ensure_ascii=False)},
-            ],
-            "temperature": 0.2,
-            "response_format": {"type": "json_object"},
-            "stream": False,
-        }
-        headers = {
-            "Content-Type": "application/json",
-            "Authorization": "Bearer " + key,
-        }
-        expected = set(range(1, len(items) + 1))
-        last_err = None
-        dropped_params = False
-        for attempt in range(4):
-            if self.cancel_event.is_set():
-                raise Canceled()
-            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-            try:
-                req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-                with urllib.request.urlopen(req, timeout=180) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-                content = data["choices"][0]["message"]["content"]
-                return parse_translations(content, expected)
-            except urllib.error.HTTPError as exc:
-                detail = exc.read().decode("utf-8", "ignore")[:300]
-                last_err = "HTTP %s %s" % (exc.code, detail)
-                if exc.code in (401, 402, 403):
-                    raise RuntimeError("鉴权或余额问题：" + last_err)
-                low = detail.lower()
-                if exc.code == 400 and not dropped_params and any(
-                        mark in low for mark in ("response_format", "json_object", "json mode", "temperature")):
-                    # 部分模型不支持 JSON 模式或自定义温度，去掉后重试
-                    payload.pop("response_format", None)
-                    payload.pop("temperature", None)
-                    dropped_params = True
-                    self.log("服务商不支持 response_format/temperature，已自动降级重试。", "warn")
-                    continue
-            except Exception as exc:
-                last_err = str(exc)
-            time.sleep(1.5 * (attempt + 1))
-        raise RuntimeError("请求失败：" + str(last_err))
-
-    # ---------------- 打包 ----------------
-    def _write_jar(self, jar, parsed, outdir, remove_sig, filled=None):
-        stem, ext = os.path.splitext(os.path.basename(jar))
-        out_path = unique_path(outdir, "%s-zhcn%s" % (stem, ext))
-        tmp_path = Path(str(out_path) + ".tmp")
-        filled = filled or {}
-
-        changes = {
-            entry: json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
-            for entry, data in parsed.items()
-        }
-        counts = {entry: len(items) for entry, items in filled.items()}
-        merged_zh = {}
-        with zipfile.ZipFile(jar) as zf:
-            for entry, items in filled.items():
-                target = zh_name(entry)
-                if not items or not entry_exists(zf, target):
-                    continue
-                try:
-                    base_obj = json.loads(read_entry(zf, target).decode("utf-8-sig"))
-                except Exception:
-                    continue
-                for path, trans in items:
-                    try:
-                        set_path(base_obj, path, trans)
-                    except Exception:
-                        pass
-                merged_zh[target] = json.dumps(base_obj, ensure_ascii=False, indent=2).encode("utf-8")
-
-        try:
-            with zipfile.ZipFile(jar) as zin:
-                buf = self._rewrite_zip(zin, "", changes, merged_zh, counts, remove_sig)
-            tmp_path.write_bytes(buf.getvalue())
-            os.replace(tmp_path, out_path)
-        finally:
-            if tmp_path.exists():
-                try:
-                    tmp_path.unlink()
-                except OSError:
-                    pass
-        return out_path
-
-    def _rewrite_zip(self, zin, prefix, changes, merged_zh, counts, remove_sig):
-        """递归重写 zip（含嵌套 jar），changes/merged_zh 均使用 outer!/inner 虚拟路径。"""
-        buf = io.BytesIO()
-        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zout:
-            existing = set(zin.namelist())
-            for info in zin.infolist():
-                name = info.filename
-                full = prefix + name
-                if prefix == "" and name in remove_sig:
-                    self.log("删除签名文件：%s" % name, "warn")
-                    continue
-                if name.lower().endswith(".jar"):
-                    has_changes = any(k.startswith(full + "!/") for k in changes)
-                    has_zh = any(k.startswith(full + "!/") for k in merged_zh)
-                    if has_changes or has_zh:
-                        with zipfile.ZipFile(io.BytesIO(zin.read(name))) as zinner:
-                            inner_buf = self._rewrite_zip(
-                                zinner, full + "!/", changes, merged_zh, counts, set())
-                        zout.writestr(info, inner_buf.getvalue())
-                        continue
-                if full in changes:
-                    zout.writestr(info, changes[full])
-                    target = zh_name(name)
-                    if target not in existing:
-                        new_info = zipfile.ZipInfo(target, date_time=time.localtime()[:6])
-                        new_info.compress_type = info.compress_type
-                        zout.writestr(new_info, changes[full])
-                        existing.add(target)
-                        self.log("新增：%s%s（已覆盖 %s 的内容）" % (prefix, target, full), "ok")
-                    else:
-                        self.log("保留已有 %s%s，并补入 %d 条新译文。"
-                                 % (prefix, target, counts.get(full, 0)), "ok")
-                elif full in merged_zh:
-                    zout.writestr(info, merged_zh[full])
-                else:
-                    zout.writestr(info, zin.read(name))
-        return buf
+def gui_main():
+    App().mainloop()
 
 
-def save_cache(path, cache):
-    try:
-        write_json_file(path, cache)
-    except Exception:
-        pass
+# ---------------------------------------------------------------- 命令行模式
 
-
-def parse_translations(content, expected):
-    text = (content or "").strip()
-    if text.startswith("```"):
-        text = re.sub(r"^```[A-Za-z]*\s*", "", text)
-        text = re.sub(r"\s*```$", "", text)
-    obj = json.loads(text)
-    if isinstance(obj, dict) and isinstance(obj.get("translations"), dict):
-        obj = obj["translations"]
-    result = {}
-    if isinstance(obj, dict):
-        for k, v in obj.items():
-            try:
-                idx = int(str(k).strip())
-            except Exception:
-                continue
-            if idx in expected and isinstance(v, str):
-                result[idx] = v
-    return result
-
-
-# ---------------- 命令行模式（供 Java 界面调用） ----------------
 def _cli_emit(kind, **fields):
     parts = [kind]
     for key, value in fields.items():
@@ -1756,145 +2599,125 @@ def _cli_emit(kind, **fields):
     sys.stdout.flush()
 
 
-class _StdoutQueue:
-    """把界面队列消息转成制表符分隔的 stdout 协议行。"""
-
-    def put(self, msg):
-        kind = msg[0]
-        if kind == "log":
-            _cli_emit("LOG", level=msg[1], msg=msg[2])
-        elif kind == "status":
-            _cli_emit("STATUS", msg=msg[1])
-        elif kind == "stats":
-            _cli_emit("STATS", **msg[1])
-        elif kind == "progress":
-            _cli_emit("PROGRESS", done=msg[1], total=msg[2])
-        elif kind == "row":
-            _cli_emit("ROW", file=msg[1], key=msg[2], src=msg[3], dst=msg[4], flag=msg[5])
-        elif kind == "outpath":
-            _cli_emit("OUTPATH", path=msg[1])
-        elif kind == "done":
-            _cli_emit("DONE")
-
-    def empty(self):
-        return True
-
-
-class CliRunner:
-    """无界面运行器：复用 App 的翻译/打包逻辑，仅替换日志输出。"""
-
-    def __init__(self):
-        self.q = _StdoutQueue()
-        self.cancel_event = threading.Event()
+class CliRunner(Translator):
+    """无界面运行器：把进度转换为制表符分隔的 stdout 协议行。"""
 
     def log(self, msg, level="info"):
-        self.q.put(("log", level, msg))
+        _cli_emit("LOG", level=level, msg=msg)
 
-    def _worker(self, *args):
-        return App._worker(self, *args)
+    def status(self, msg):
+        _cli_emit("STATUS", msg=msg)
 
-    def _run(self, *args):
-        return App._run(self, *args)
+    def stats(self, **fields):
+        _cli_emit("STATS", **fields)
 
-    def _write_jar(self, *args):
-        return App._write_jar(self, *args)
+    def progress(self, done, total):
+        _cli_emit("PROGRESS", done=done, total=total)
 
-    def _rewrite_zip(self, *args):
-        return App._rewrite_zip(self, *args)
+    def row(self, entry, path, src, dst, level):
+        key = ".".join(str(p) for p in path)
+        _cli_emit("ROW", file=modid_of(entry), key=key, src=src, dst=dst, flag=level)
 
-    def _emit_row(self, *args):
-        return App._emit_row(self, *args)
-
-    def _free_engines(self, *args):
-        return App._free_engines(self, *args)
-
-    def _free_translate(self, *args):
-        return App._free_translate(self, *args)
-
-    def _official_translate(self, *args):
-        return App._official_translate(self, *args)
-
-    def _dict_lookup(self, *args):
-        return App._dict_lookup(self, *args)
-
-    def _translate_chunk(self, *args):
-        return App._translate_chunk(self, *args)
-
-    def _api_request(self, *args):
-        return App._api_request(self, *args)
+    def outpath(self, path):
+        _cli_emit("OUTPATH", path=path)
 
 
-def cli_main():
+def _read_cli_config(stream):
+    """读取 Java 端传入的配置；遇到 end=1 或 EOF 结束。"""
+    config = {"entry": []}
+    for raw in stream:
+        line = raw.strip("\r\n")
+        if not line:
+            continue
+        key, _, value = line.partition("=")
+        if key == "end":
+            break
+        if key == "entry":
+            config["entry"].append(urllib.parse.unquote_plus(value))
+        elif key:
+            config[key] = urllib.parse.unquote_plus(value)
+    return config
+
+
+def run_cli():
     for stream in (sys.stdin, sys.stdout):
         try:
             stream.reconfigure(encoding="utf-8", errors="replace")
         except Exception:
             pass
 
-    config = {"entry": []}
-    for raw in sys.stdin:
-        line = raw.strip("\r\n")
-        if not line:
-            continue
-        key, _, value = line.partition("=")
-        value = urllib.parse.unquote_plus(value)
-        if key == "entry":
-            config["entry"].append(value)
-        elif key:
-            config[key] = value
+    config = _read_cli_config(sys.stdin)
+    jar = config.get("jar", "")
+    if not jar or not os.path.isfile(jar):
+        _cli_emit("LOG", level="err", msg="jar 文件不存在：%s" % jar)
+        _cli_emit("FAIL", msg="jar 文件不存在")
+        return 1
 
     glossary = {}
     glossary_path = config.get("glossary", "").strip()
     if glossary_path:
         try:
-            text = Path(glossary_path).read_text(encoding="utf-8-sig")
-            for line in text.splitlines():
-                line = line.strip()
-                if not line or line.startswith("#") or "=" not in line:
-                    continue
-                src, dst = line.split("=", 1)
-                if src.strip() and dst.strip():
-                    glossary[src.strip()] = dst.strip()
+            glossary = load_glossary(glossary_path)
         except Exception as exc:
             _cli_emit("LOG", level="err", msg="术语表读取失败：%s" % exc)
             _cli_emit("FAIL", msg="术语表读取失败")
             return 1
 
-    runner = CliRunner()
+    entries = config.get("entry") or []
+    if not entries:
+        try:
+            entries, _ = scan_lang_entries(jar)
+            entries = [e for e in entries if is_english_entry(e)]
+        except Exception as exc:
+            _cli_emit("LOG", level="err", msg="扫描失败：%s" % exc)
+            _cli_emit("FAIL", msg="扫描失败")
+            return 1
+
     remove_sig = set()
     if config.get("remove_sig") == "1":
-        try:
-            with zipfile.ZipFile(config.get("jar", "")) as zf:
-                for name in zf.namelist():
-                    if name.startswith("META-INF/") and name.upper().endswith((".SF", ".RSA", ".DSA")):
-                        remove_sig.add(name)
-        except Exception:
-            remove_sig = set()
+        remove_sig = set(signature_entries(jar))
+
     try:
-        runner._worker(
-            config.get("jar", ""),
-            config.get("entry", []),
-            config.get("key", ""),
-            config.get("base", ""),
-            config.get("model", ""),
-            int(config.get("batch") or 100),
-            glossary,
-            Path(config.get("outdir") or "."),
-            remove_sig,
-            config.get("use_dict", "1") == "1",
-            config.get("provider", "DeepSeek"),
-            {
-                "url": config.get("custom_url", ""),
-                "field": config.get("custom_field", "") or "translation",
-            },
-        )
+        busy = int(config.get("batch") or 100)
+    except Exception:
+        busy = 100
+    try:
+        workers = int(config.get("workers") or 1)
+    except Exception:
+        workers = 1
+
+    runner = CliRunner(
+        jar, entries,
+        key=config.get("key", ""),
+        base=config.get("base", ""),
+        model=config.get("model", ""),
+        batch=busy,
+        glossary=glossary,
+        outdir=Path(config.get("outdir") or os.path.dirname(jar)),
+        remove_sig=remove_sig,
+        use_dict=config.get("use_dict", "1") == "1",
+        provider=config.get("provider", "DeepSeek"),
+        custom={"url": config.get("custom_url", ""),
+                "field": config.get("custom_field", "") or "translation"},
+        resume=config.get("resume", "1") == "1",
+        workers=workers,
+    )
+    try:
+        runner.run()
+    except Canceled:
+        _cli_emit("LOG", level="warn", msg="任务已取消")
+        _cli_emit("STATUS", msg="已取消")
+        _cli_emit("DONE")
+        return 130
     except Exception as exc:
+        _cli_emit("LOG", level="err", msg="错误：%s" % exc)
         _cli_emit("FAIL", msg=str(exc))
         return 1
+    _cli_emit("DONE")
     return 0
 
 
 if __name__ == "__main__":
     if "--cli" in sys.argv:
-        sys.exit(cli_main())
-    App().mainloop()
+        sys.exit(run_cli())
+    gui_main()

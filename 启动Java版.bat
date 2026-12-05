@@ -9,5 +9,6 @@ where javaw >nul 2>nul
 if %errorlevel%==0 (
   start "" javaw -jar "TeaTool.jar"
 ) else (
-  start "" "C:\Program Files\Java\jdk-21.0.10\bin\javaw.exe" -jar "TeaTool.jar"
+  echo Java not found. Please install Java 21 or newer.
+  pause
 )
