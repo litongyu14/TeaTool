@@ -114,11 +114,14 @@ public class TeaTool extends JFrame {
     private FlatButton openButton;
 
     private Engine engine;
-    private boolean running;
+    private volatile boolean running;
     private JarScan.Result scanResult;
     private String lastProvider;
     private String lastOutput;
     private File lastDir;
+    private String pythonLog = "";
+    private final List<Object[]> pendingRows = new java.util.ArrayList<>();
+    private final List<Runnable> pendingUi = new java.util.ArrayList<>();
 
     public TeaTool() {
         super("TeaTool · Minecraft 模组汉化工具");
@@ -137,6 +140,7 @@ public class TeaTool extends JFrame {
 
         loadConfig();
         setRunning(false);
+        startEventPump();
         addWindowListener(new WindowAdapter() {
             @Override public void windowClosing(WindowEvent e) {
                 onClose();
@@ -144,6 +148,44 @@ public class TeaTool extends JFrame {
         });
         setLocationRelativeTo(null);
     }
+
+    /** 后台线程只入队，由 EDT 统一刷新界面，避免跨线程修改 Swing 组件。 */
+    private void startEventPump() {
+        javax.swing.Timer pump = new javax.swing.Timer(120, e -> drainEvents());
+        pump.start();
+    }
+
+    private void drainEvents() {
+        List<Object[]> rows;
+        List<Runnable> actions;
+        synchronized (pendingRows) {
+            rows = new java.util.ArrayList<>(pendingRows);
+            pendingRows.clear();
+            actions = new java.util.ArrayList<>(pendingUi);
+            pendingUi.clear();
+        }
+        for (Runnable action : actions) {
+            try {
+                action.run();
+            } catch (Exception ignored) {
+                // 单条界面更新失败不影响整体
+            }
+        }
+        if (!rows.isEmpty()) {
+            java.util.Vector<Object> added = new java.util.Vector<>();
+            for (Object[] row : rows) {
+                if (previewModel.getRowCount() >= MAX_PREVIEW_ROWS) break;
+                added.add(row);
+            }
+            if (!added.isEmpty()) {
+                for (Object row : added) {
+                    previewModel.addRow((Object[]) row);
+                }
+            }
+        }
+    }
+
+    private static final int MAX_PREVIEW_ROWS = 5000;
 
     private static Path resolveAppDir() {
         try {
@@ -269,6 +311,8 @@ public class TeaTool extends JFrame {
         JPanel tools = new JPanel(new FlowLayout(FlowLayout.LEFT, 0, 0));
         tools.setOpaque(false);
         tools.add(smallButton("全选英文", e -> selectEnglish()));
+        tools.add(Box.createHorizontalStrut(8));
+        tools.add(smallButton("全选", e -> selectAllLangs()));
         tools.add(Box.createHorizontalStrut(8));
         tools.add(smallButton("清空", e -> langList.clearSelection()));
         tools.add(Box.createHorizontalStrut(10));
@@ -779,6 +823,17 @@ public class TeaTool extends JFrame {
         }.execute();
     }
 
+    private void selectAllLangs() {
+        if (langModel.isEmpty()) {
+            updateLangCount();
+            return;
+        }
+        int[] all = new int[langModel.size()];
+        for (int i = 0; i < all.length; i++) all[i] = i;
+        langList.setSelectedIndices(all);
+        updateLangCount();
+    }
+
     private void selectEnglish() {
         if (langModel.isEmpty()) {
             updateLangCount();
@@ -791,6 +846,10 @@ public class TeaTool extends JFrame {
         }
         int[] selected = new int[count];
         System.arraycopy(indexes, 0, selected, 0, count);
+        if (count == 0) {
+            // 没有 en_us 时默认选中第一个非中文文件，避免无处下手
+            selected = new int[]{0};
+        }
         langList.setSelectedIndices(selected);
         updateLangCount();
     }
@@ -894,8 +953,9 @@ public class TeaTool extends JFrame {
 
         try {
             engine = new Engine();
-            engine.start(config, entries, this::onEngineEvent);
+            pythonLog = engine.start(config, entries, this::onEngineEvent);
             appendLog("info", "已启动：" + provider + " · " + model);
+            appendLog("info", "核心命令：" + pythonLog);
         } catch (Exception exc) {
             setRunning(false);
             appendLog("err", "启动失败：" + exc.getMessage());
@@ -905,53 +965,62 @@ public class TeaTool extends JFrame {
     }
 
     private void onEngineEvent(String type, Map<String, String> data) {
-        SwingUtilities.invokeLater(() -> handleEvent(type, data));
+        synchronized (pendingUi) {
+            switch (type) {
+                case "LOG":
+                    pendingUi.add(() -> appendLogDirect(data.getOrDefault("level", "info"),
+                            data.getOrDefault("msg", "")));
+                    break;
+                case "STATUS":
+                    pendingUi.add(() -> statusLabel.setText(data.getOrDefault("msg", "")));
+                    break;
+                case "STATS":
+                    pendingUi.add(() -> applyStats(data));
+                    break;
+                case "PROGRESS":
+                    pendingUi.add(() -> applyProgress(data));
+                    break;
+                case "ROW":
+                    synchronized (pendingRows) {
+                        pendingRows.add(new Object[]{
+                                data.getOrDefault("file", ""),
+                                data.getOrDefault("key", ""),
+                                data.getOrDefault("src", ""),
+                                data.getOrDefault("dst", ""),
+                                data.getOrDefault("flag", "ok")});
+                    }
+                    break;
+                case "OUTPATH":
+                    pendingUi.add(() -> lastOutput = data.get("path"));
+                    break;
+                case "DONE":
+                    pendingUi.add(() -> finishRun("完成"));
+                    break;
+                case "FAIL":
+                    pendingUi.add(() -> {
+                        appendLogDirect("err", data.getOrDefault("msg", "未知错误"));
+                        finishRun("出错");
+                    });
+                    break;
+                default:
+                    break;
+            }
+        }
     }
 
-    private void handleEvent(String type, Map<String, String> data) {
-        switch (type) {
-            case "LOG":
-                appendLog(data.getOrDefault("level", "info"), data.getOrDefault("msg", ""));
-                break;
-            case "STATUS":
-                statusLabel.setText(data.getOrDefault("msg", ""));
-                break;
-            case "STATS":
-                if (data.containsKey("todo")) todoCard.setValue(parseInt(data.get("todo")));
-                if (data.containsKey("cached")) cachedCard.setValue(parseInt(data.get("cached")));
-                if (data.containsKey("done")) doneCard.setValue(parseInt(data.get("done")));
-                if (data.containsKey("fail")) failCard.setValue(parseInt(data.get("fail")));
-                break;
-            case "PROGRESS":
-                int done = parseInt(data.get("done"));
-                int total = parseInt(data.get("total"));
-                progress.setProgress(done, total);
-                int percent = total > 0 ? (int) Math.round(done * 100.0 / total) : 0;
-                progressLabel.setText(done + " / " + total + "  （" + percent + "%）");
-                break;
-            case "ROW":
-                if (previewModel.getRowCount() < 3000) {
-                    previewModel.addRow(new Object[]{
-                            data.getOrDefault("file", ""),
-                            data.getOrDefault("key", ""),
-                            data.getOrDefault("src", ""),
-                            data.getOrDefault("dst", ""),
-                            data.getOrDefault("flag", "ok")});
-                }
-                break;
-            case "OUTPATH":
-                lastOutput = data.get("path");
-                break;
-            case "DONE":
-                finishRun("完成");
-                break;
-            case "FAIL":
-                appendLog("err", data.getOrDefault("msg", "未知错误"));
-                finishRun("出错");
-                break;
-            default:
-                break;
-        }
+    private void applyStats(Map<String, String> data) {
+        if (data.containsKey("todo")) todoCard.setValue(parseInt(data.get("todo")));
+        if (data.containsKey("cached")) cachedCard.setValue(parseInt(data.get("cached")));
+        if (data.containsKey("done")) doneCard.setValue(parseInt(data.get("done")));
+        if (data.containsKey("fail")) failCard.setValue(parseInt(data.get("fail")));
+    }
+
+    private void applyProgress(Map<String, String> data) {
+        int done = parseInt(data.get("done"));
+        int total = parseInt(data.get("total"));
+        progress.setProgress(done, total);
+        int percent = total > 0 ? (int) Math.round(done * 100.0 / total) : 0;
+        progressLabel.setText(done + " / " + total + "  （" + percent + "%）");
     }
 
     private static int parseInt(String value) {
@@ -976,17 +1045,22 @@ public class TeaTool extends JFrame {
 
     private void cancelRun() {
         if (!running) return;
-        if (engine != null) engine.cancel();
-        appendLog("warn", "已请求取消，等待进程退出…");
+        appendLog("warn", "已请求取消，等待核心结束当前批次…");
         statusLabel.setText("正在取消…");
-        javax.swing.Timer timer = new javax.swing.Timer(1200, e -> {
-            if (!running) return;
-            running = false;
-            runButton.setEnabled(true);
-            cancelButton.setEnabled(false);
-            statusLabel.setText("已取消");
+        if (engine != null) engine.cancel();
+        javax.swing.Timer timer = new javax.swing.Timer(400, null);
+        timer.addActionListener(e -> {
+            if (!running) {
+                timer.stop();
+                return;
+            }
+            if (engine == null || !engine.running()) {
+                timer.stop();
+                appendLog("warn", "已取消（已翻译的结果已写入缓存，下次可继续）。");
+                finishRun("已取消");
+            }
         });
-        timer.setRepeats(false);
+        timer.setRepeats(true);
         timer.start();
     }
 
@@ -995,6 +1069,8 @@ public class TeaTool extends JFrame {
         if (runButton != null) runButton.setEnabled(!value);
         if (cancelButton != null) cancelButton.setEnabled(value);
         if (openButton != null) openButton.setEnabled(!value && lastOutput != null);
+        if (langList != null) langList.setEnabled(!value);
+        if (providerBox != null) providerBox.setEnabled(!value);
     }
 
     private void openOutputDir() {
@@ -1013,16 +1089,23 @@ public class TeaTool extends JFrame {
     }
 
     private void appendLog(String level, String message) {
-        SwingUtilities.invokeLater(() -> {
-            try {
-                String time = LocalTime.now().format(DateTimeFormatter.ofPattern("HH:mm:ss"));
-                logDoc.insertString(logDoc.getLength(), "[" + time + "] " + message + "\n",
-                        logDoc.getStyle(level == null ? "info" : level));
-                logPane.setCaretPosition(logDoc.getLength());
-            } catch (Exception ignored) {
-                // 忽略日志插入异常
+        synchronized (pendingUi) {
+            pendingUi.add(() -> appendLogDirect(level, message));
+        }
+    }
+
+    private void appendLogDirect(String level, String message) {
+        try {
+            String time = LocalTime.now().format(DateTimeFormatter.ofPattern("HH:mm:ss"));
+            logDoc.insertString(logDoc.getLength(), "[" + time + "] " + message + "\n",
+                    logDoc.getStyle(level == null ? "info" : level));
+            if (logDoc.getLength() > 400_000) {
+                logDoc.remove(0, logDoc.getLength() - 400_000);
             }
-        });
+            logPane.setCaretPosition(logDoc.getLength());
+        } catch (Exception ignored) {
+            // 忽略日志插入异常
+        }
     }
 
     private void warn(String message) {
