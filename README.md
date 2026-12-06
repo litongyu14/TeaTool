@@ -1,6 +1,6 @@
 # TeaTool
 
-Minecraft 模组 jar 汉化工具，提供 **Python 图形界面** 与 **Java Swing 深色界面** 两种前端，翻译与打包逻辑复用同一套 Python 核心。
+Minecraft 模组 jar 汉化工具，提供 **Python 图形界面** 与 **Java Swing 界面（深色 / 明亮双主题）** 两种前端，翻译与打包逻辑复用同一套 Python 核心。
 
 把模组 jar 里的英文语言文件翻译为简体中文，并重新打包为 `原名-zhcn.jar`，原 jar 不会被修改。
 
@@ -16,7 +16,7 @@ Minecraft 模组 jar 汉化工具，提供 **Python 图形界面** 与 **Java Sw
 - 重新打包时保留全部 zip 条目顺序、时间戳与压缩方式，签名文件按需删除
 - 打包先写临时文件并完整性校验，失败不会留下半成品 jar
 - 支持自定义术语表（每行 `英文=中文`），只发送当前批次实际命中的术语
-- Java 界面为深色扁平风，零第三方依赖；Python 界面与 Java 界面共用同一核心
+- Java 界面为扁平风，支持深色 / 明亮模式一键切换（记忆上次选择），内置 OPPO Sans 4.0 字体，零第三方依赖；Python 界面与 Java 界面共用同一核心
 
 ## 运行环境
 
@@ -25,7 +25,7 @@ Minecraft 模组 jar 汉化工具，提供 **Python 图形界面** 与 **Java Sw
 | Python 界面 / 翻译核心 | Python 3.9+，仅标准库，无需安装任何 pip 包 |
 | Java 界面 | Java 21+（`javac` / `java`） |
 
-Java 界面本质上是 Python 核心的前端，运行 `TeaTool.jar` 时 **`teatool.py` 必须与 jar 放在同一目录**。
+Java 界面本质上是 Python 核心的前端，运行 `TeaTool.jar` 时 **`teatool.py` 必须与 jar 放在同一目录**；界面字体从同目录的 `fonts/OPPO Sans 4.0.ttf` 加载，缺少该文件时会自动回退到系统字体。
 
 ## 快速开始
 
@@ -92,6 +92,11 @@ java -jar TeaTool.jar
 - Java 版配置：`teatool_java.properties`
 - 两者互相独立，均只保存在本机，已加入 `.gitignore`
 - 勾选「记住」才会保存 Key；取消勾选可不在本地留存
+- 翻译缓存位于用户缓存目录，**不会写入 mods / 输出目录**：
+  - Windows：`%LOCALAPPDATA%\TeaTool\cache`
+  - macOS：`~/Library/Caches/TeaTool`
+  - Linux：`~/.cache/teatool`
+- 旧版本遗留在输出目录的 `teatool_cache.json` / `teatool_vmct_cache.json` 会在下次运行时自动合并到新位置并删除
 
 Python 版还支持环境变量：
 
@@ -147,9 +152,10 @@ python tools/push_github.py --user 你的用户名 --create --push
 ```
 teatool.py              Python 界面 + 翻译/打包核心（含 --cli 模式）
 TeaTool.jar             Java 界面（需与 teatool.py 同目录）
+fonts/                  OPPO Sans 4.0 字体与授权说明（Java 界面使用）
 java-src/               Java 源码
-  TeaTool.java          主界面与交互
-  Theme.java            深色主题与自绘控件
+  TeaTool.java          主界面与交互（含明暗主题切换）
+  Theme.java            明暗主题、字体与自绘控件
   Engine.java           Python 进程与协议
   JarScan.java          嵌套 jar 扫描与签名检测
   Store.java            配置存储
@@ -203,8 +209,12 @@ jar 若带签名，修改后签名失效。程序检测到 `META-INF/*.SF/.RSA/.
 ## 免责声明
 
 本项目仅用于个人学习与本地汉化。请遵守模组作者的分发许可，不要公开分发未经授权的模组文件。
-本项目所提供内容与 Minecraft 官方无关，未获 Mojang 或 Microsoft 任何形式的认可或授权
 
 ## License
 
 [MIT](LICENSE)
+
+Java 界面使用了 [OPPO Sans 4.0](https://www.coloros.com/article/A00000074/) 字体，
+字体版权归 Guangdong OPPO Mobile Telecommunications Corp., Ltd. 所有，
+按 OPPO Sans Fonts License Agreement 随程序原样分发，授权全文见
+[fonts/OPPO Sans 4.0 License Notice.txt](fonts/OPPO%20Sans%204.0%20License%20Notice.txt)。
