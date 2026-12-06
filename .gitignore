@@ -2,9 +2,10 @@
 teatool_config.json
 teatool_java.properties
 
-# 缓存
+# 缓存（旧版位置；新版在用户缓存目录）
 teatool_cache.json
 teatool_vmct_cache.json
+.cache/
 
 # Python
 __pycache__/
