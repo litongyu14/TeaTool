@@ -48,7 +48,7 @@ VMCT_RETRY = 2
 CALL_WORKERS = 4             # 免费 / 官方接口并发数
 MAX_FAIL_RATE = 0.5          # 单批失败率超过该值判定为服务不可用
 
-USER_AGENT = "teatool/2.1"
+USER_AGENT = "teatool/2.2"
 
 PROVIDERS = {
     "DeepSeek": {
@@ -972,6 +972,43 @@ def save_cache(path, cache):
         pass
 
 
+def app_cache_dir():
+    """工作缓存放在用户缓存目录，避免在 mods/输出目录留下 json 文件。"""
+    if os.name == "nt":
+        base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+        target = base / "TeaTool" / "cache"
+    elif sys.platform == "darwin":
+        target = Path.home() / "Library" / "Caches" / "TeaTool"
+    else:
+        base = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
+        target = base / "teatool"
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+        return target
+    except OSError:
+        fallback = APP_DIR / ".cache"
+        fallback.mkdir(parents=True, exist_ok=True)
+        return fallback
+
+
+def migrate_cache(legacy, target):
+    """把旧版写在输出目录的缓存并入新位置，成功后清理旧文件。"""
+    if not legacy.exists():
+        return
+    old = read_json_file(legacy, {})
+    if isinstance(old, dict) and old:
+        new = read_json_file(target, {})
+        if not isinstance(new, dict):
+            new = {}
+        for key_name, value in old.items():
+            new.setdefault(key_name, value)
+        save_cache(target, new)
+    try:
+        legacy.unlink()
+    except OSError:
+        pass
+
+
 def load_glossary(path):
     """读取术语表（每行 英文=中文），返回 {英文: 中文}。"""
     glossary = {}
@@ -1086,7 +1123,9 @@ class Translator:
         if reused:
             self.stats(done=reused)
 
-        cache_path = self.outdir / "teatool_cache.json"
+        cache_dir = app_cache_dir()
+        cache_path = cache_dir / "translation_cache.json"
+        migrate_cache(self.outdir / "teatool_cache.json", cache_path)
         cache = read_json_file(cache_path, {})
         if not isinstance(cache, dict):
             cache = {}
@@ -1128,7 +1167,7 @@ class Translator:
                              source=self.src)
         self.outpath(str(out_path))
         self.log("已输出：%s" % out_path, "ok")
-        self.log("缓存文件：%s" % cache_path)
+        self.log("缓存目录：%s" % cache_dir)
         self.log("完成。", "ok")
         self.status("完成 · 输出 %s" % out_path.name)
         return out_path
@@ -1184,7 +1223,8 @@ class Translator:
             mode = "llm"
 
         if self.use_dict:
-            self.dict_cache_path = self.outdir / "teatool_vmct_cache.json"
+            self.dict_cache_path = app_cache_dir() / "vmct_cache.json"
+            migrate_cache(self.outdir / "teatool_vmct_cache.json", self.dict_cache_path)
             dict_cache = read_json_file(self.dict_cache_path, {}) if self.resume else {}
             self.dict_cache = dict_cache if isinstance(dict_cache, dict) else {}
         else:
