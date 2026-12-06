@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>12</LangVersion>
+    <RootNamespace>TeaTool.Client</RootNamespace>
+    <AssemblyName>TeaTool.Client</AssemblyName>
+    <Version>2.3.0</Version>
+    <AssemblyVersion>2.3.0.0</AssemblyVersion>
+    <FileVersion>2.3.0.0</FileVersion>
+    <Product>TeaTool</Product>
+    <AssemblyTitle>TeaTool.Client</AssemblyTitle>
+    <Description>TeaTool Python 核心的 .NET 客户端（JSON Lines 协议）</Description>
+    <Copyright>MIT License</Copyright>
+  </PropertyGroup>
+
+</Project>

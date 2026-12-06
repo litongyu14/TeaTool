@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>12</LangVersion>
+    <RootNamespace>TeaTool.Wpf</RootNamespace>
+    <AssemblyName>TeaTool.Wpf</AssemblyName>
+    <Version>2.3.0</Version>
+    <AssemblyVersion>2.3.0.0</AssemblyVersion>
+    <FileVersion>2.3.0.0</FileVersion>
+    <Product>TeaTool</Product>
+    <AssemblyTitle>TeaTool · Minecraft 模组汉化器</AssemblyTitle>
+    <Description>Minecraft 模组 jar 汉化工具（.NET 8 / WPF 界面）</Description>
+    <Copyright>MIT License</Copyright>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\TeaTool.Client\TeaTool.Client.csproj" />
+  </ItemGroup>
+
+</Project>
