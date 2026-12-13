@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>12</LangVersion>
+    <!-- PyJsonEncoder（复刻 Python json 转义规则的自定义 JavaScriptEncoder）需要 unsafe：
+         JavaScriptEncoder 的 FindFirstCharacterToEncode / TryEncodeUnicodeScalar 是 char* 指针签名，
+         必须 unsafe 重写。 -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <RootNamespace>TeaTool.Core</RootNamespace>
+    <AssemblyName>TeaTool.Core</AssemblyName>
+    <Version>2.4.0</Version>
+    <AssemblyVersion>2.4.0.0</AssemblyVersion>
+    <FileVersion>2.4.0.0</FileVersion>
+    <Product>TeaTool</Product>
+    <AssemblyTitle>TeaTool.Core</AssemblyTitle>
+    <Description>TeaTool C# 核心类库（teatool.py 的 .NET 8 移植）</Description>
+    <Copyright>MIT License</Copyright>
+    <!-- 本机无法访问 nuget.org：本工程必须保持零外部 NuGet 依赖 -->
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+  </PropertyGroup>
+
+</Project>

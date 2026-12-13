@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <!--
+      TeaTool.Core 的官方自测工程（对照 tests/test_core.py 的 62 个 check() 逐条移植）。
+
+      约束：
+      1. 目标框架 net8.0，与 TeaTool.Core 一致；
+      2. 【零 NuGet 依赖】：本机无法访问 nuget.org，因此不使用 xUnit / NUnit 等任何外部包，
+         只通过 ProjectReference 引用 TeaTool.Core，自己实现极简断言框架（见 TestFramework.cs）；
+      3. 输出为控制台程序（Assert 脚本式），退出码 0 = 全部通过，1 = 有失败。
+    -->
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>12</LangVersion>
+    <RootNamespace>TeaTool.Core.Tests</RootNamespace>
+    <AssemblyName>TeaTool.Core.Tests</AssemblyName>
+    <Version>2.4.0</Version>
+    <IsPackable>false</IsPackable>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <!-- 输出与 Python 版对齐，不隐藏任何异常栈，便于定位失败 -->
+    <InvariantGlobalization>false</InvariantGlobalization>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\TeaTool.Core\TeaTool.Core.csproj" />
+  </ItemGroup>
+
+</Project>
